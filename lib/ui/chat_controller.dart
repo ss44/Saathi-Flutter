@@ -3299,26 +3299,34 @@ class ChatController extends ChangeNotifier {
     if (organization.saving || organization.hasUnsavedChanges) {
       throw StateError('Save or recover conversation details before deleting');
     }
-    if (busy || !sessions.contains(session)) return;
+    if (_disposed ||
+        loading ||
+        _loadFailed ||
+        changingConnection ||
+        busy ||
+        !sessions.contains(session)) return;
     if (_preparedInputs.containsKey(session.id)) {
       throw StateError(
           'Resolve or explicitly discard held input before deleting this conversation');
     }
     // A fresh ID also clears any backend-owned state; never re-use a cleared thread.
     if (identical(session, _canonicalSession)) _canonical?.revokeInput();
-    final wasCurrent = identical(current, session);
+    busy = true;
     final index = sessions.indexOf(session);
     sessions.removeAt(index);
+    notifyListeners();
     try {
       await persist();
+      if (identical(current, session)) {
+        current = _defaultSession();
+      }
     } catch (_) {
       sessions.insert(index, session);
       rethrow;
+    } finally {
+      busy = false;
+      notifyListeners();
     }
-    if (wasCurrent) {
-      current = _defaultSession();
-    }
-    notifyListeners();
   }
 
   Future<void> clear() async {

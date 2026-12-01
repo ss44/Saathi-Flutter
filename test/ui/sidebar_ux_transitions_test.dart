@@ -421,6 +421,25 @@ void main() {
       },
     );
 
+    test('navigation during deletion keeps the newly selected conversation',
+        () async {
+      final c = ChatController(await _makeStore());
+      addTearDown(c.dispose);
+      await c.load();
+      final chats = [
+        for (final id in ['first', 'second', 'third'])
+          ChatSession(id: id, connectionId: 'removed', model: 'model'),
+      ];
+      c.sessions.addAll(chats);
+      c.select(chats.first);
+      final deleting = c.deleteSession(chats.first);
+      final fallback = c.orderedSessions().first;
+      final chosen = c.sessions.singleWhere((s) => s != fallback);
+      c.select(chosen);
+      await deleting;
+      expect(c.current, same(chosen));
+    });
+
     testWidgets(
       'row overflow menu Delete confirms, deletes non-selected without changing active draft, and falls back when deleting active',
       (tester) async {
