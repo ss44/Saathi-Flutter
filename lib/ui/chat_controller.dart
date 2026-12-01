@@ -8,6 +8,7 @@ import '../gateway/canonical_chat.dart';
 import '../gateway/hermes_gateway.dart';
 import '../gateway/host_invite.dart';
 import '../agent_runs/run_client.dart';
+import '../agent_runs/run_history_sync.dart';
 import 'transcript_presentation.dart';
 import '../agent_controls/agent_controls.dart';
 
@@ -38,7 +39,11 @@ class ChatSession {
   }) : messages = messages ?? [];
   String get title =>
       remoteTitle ??
-      (messages.isEmpty ? 'New conversation' : messages.first.content);
+      (messages.isEmpty
+          ? 'New conversation'
+          : messages.first.content.isEmpty && messages.first.photos.isNotEmpty
+              ? 'Photo message'
+              : messages.first.content);
   DateTime? get latestMessageAt {
     DateTime? latestVisible;
     for (final message in messages) {
@@ -88,7 +93,13 @@ class ChatSession {
 
 typedef CoreFactory = SaathiCore Function();
 
-enum _DispatchResult { completed, admitted, dispatchedUnknown, notDispatched }
+enum _DispatchResult {
+  completed,
+  admitted,
+  stopped,
+  dispatchedUnknown,
+  notDispatched,
+}
 
 class _DispatchPermission {
   final QueuedFollowup source;
@@ -98,6 +109,7 @@ class _DispatchPermission {
 
 class QueuedFollowup {
   final String text;
+  final List<ChatPhoto> photos;
   final ChatSession session;
   final Map<String, dynamic> connection;
   final CapturedInstructions captured;
@@ -108,9 +120,11 @@ class QueuedFollowup {
     this.session,
     this.connection, {
     CapturedInstructions? captured,
+    List<ChatPhoto> photos = const [],
     String? replyId,
     String? model,
-  })  : model = model ?? session.model,
+  })  : photos = List.unmodifiable(photos),
+        model = model ?? session.model,
         captured =
             captured ?? CapturedInstructions(null, 0, session.systemPrompt),
         replyId = replyId ?? 'reply-${runIdentity()}';
@@ -177,6 +191,9 @@ class ChatController extends ChangeNotifier {
   final _quarantinedInputs = <ChatSession>{};
   static const preparedInputsKey = 'saathi.prepared-inputs.v1';
   static const maxInputLength = 256 * 1024;
+  static const maxStreamPreviewLength = 256 * 1024;
+  static const _stopQueueNotice =
+      'Stopped work pauses the queue. Review the result before choosing Resume.';
 
   ConversationIdentity identityOf(ChatSession session) =>
       ConversationIdentity(session.connectionId, session.id);
@@ -251,8 +268,9 @@ class ChatController extends ChangeNotifier {
     return pendingPersonaReason(identityOf(session));
   }
 
-  /// Save only future direct replies. Existing work and connection ownership are
-  /// immutable; native session mutation requires a separate verified adapter API.
+  /// Save only future direct replies and optional local display name. Existing
+  /// work and connection ownership are immutable; native session mutation
+  /// requires a separate verified adapter API.
   Future<void> saveChatSettings(
     ChatSession session, {
     required Map<String, dynamic>? originalConnection,
@@ -260,6 +278,7 @@ class ChatController extends ChangeNotifier {
     required String model,
     required String instructions,
     required String? personaId,
+    String? displayName,
   }) async {
     if (selection != selectionGeneration || !identical(current, session)) {
       throw StateError('The conversation changed. Reopen chat settings.');
@@ -269,6 +288,7 @@ class ChatController extends ChangeNotifier {
       replyModel: model,
       instructions: instructions,
       personaId: personaId,
+      displayName: displayName,
       restriction: () {
         // Once Save is accepted, recovery belongs to this original conversation,
         // not whichever chat is selected when the user retries its storage write.
@@ -277,6 +297,39 @@ class ChatController extends ChangeNotifier {
           return 'The original connection changed. Recover its settings before sending.';
         }
         return chatSettingsRestriction(session);
+      },
+    );
+  }
+
+  /// Save a local display name for [session] without modifying model, persona,
+  /// instructions, or server configuration.
+  Future<void> renameConversation(
+    ChatSession session, {
+    required Map<String, dynamic>? originalConnection,
+    required int selection,
+    required String displayName,
+  }) async {
+    if (selection != selectionGeneration || !identical(current, session)) {
+      throw StateError('The conversation changed. Reopen chat settings.');
+    }
+    await organization.renameConversation(
+      identityOf(session),
+      displayName,
+      restriction: () {
+        if (_disposed ||
+            _loadFailed ||
+            loading ||
+            !sessions.contains(session)) {
+          return 'The original conversation is unavailable.';
+        }
+        if (originalConnection != null &&
+            !isCurrentConnection(originalConnection)) {
+          return 'The original connection changed. Recover its settings before sending.';
+        }
+        if (changingConnection || unsavedChanges) {
+          return 'Finish connection changes or recover unsaved replies first.';
+        }
+        return null;
       },
     );
   }
@@ -672,7 +725,59 @@ class ChatController extends ChangeNotifier {
       connections.any((c) => identical(c, item.connection)) &&
       item.connection['id'] == item.session.connectionId;
 
-  bool submit(String text) {
+  final _verifiedRunPhotos = Expando<Object>();
+
+  bool _supportsPhotos(Map<String, dynamic> connection) =>
+      connection['type'] == 'hermes' &&
+      _verifiedRunPhotos[connection] != null &&
+      identical(_verifiedRunPhotos[connection], _controlRevisions[connection]);
+
+  /// Whether the composer can offer to check Hermes API photo support.
+  bool get canPickPhotos =>
+      !readOnly &&
+      !changingConnection &&
+      _selectedConnection?['type'] == 'hermes';
+
+  /// Photo submission requires a verified Hermes Runs connection.
+  bool get canAttachPhotos =>
+      canPickPhotos && _supportsPhotos(_selectedConnection!);
+
+  /// Verify the current Hermes HTTP connection before opening a device picker.
+  /// This sends only capability discovery and binds the result to selection and
+  /// credential revision.
+  Future<bool> verifyPhotoInput() async {
+    if (!canPickPhotos) return false;
+    final connection = _selectedConnection!;
+    final selection = selectionGeneration;
+    final generation = _runsGeneration;
+    final revision = _controlRevisions[connection] ??= Object();
+    bool current() =>
+        !_disposed &&
+        !_background &&
+        !_runsPaused &&
+        !changingConnection &&
+        selection == selectionGeneration &&
+        generation == _runsGeneration &&
+        identical(revision, _controlRevisions[connection]) &&
+        isCurrentConnection(connection);
+    RunClient? client;
+    try {
+      client = await _runClient(connection, isCurrent: current);
+      await client.discover();
+      if (!current()) return false;
+      _verifiedRunPhotos[connection] = client.photosSupported ? revision : null;
+      return client.photosSupported;
+    } catch (_) {
+      if (current()) _verifiedRunPhotos[connection] = null;
+      return false;
+    } finally {
+      client?.close();
+    }
+  }
+
+  /// Accepts a text or photo draft into the original conversation's send queue.
+  /// A false return leaves the entire draft with the caller.
+  bool submit(String text, {List<ChatPhoto> photos = const []}) {
     final session = current;
     if (!_validInput(text, session)) return false;
     if (_disposed ||
@@ -685,18 +790,26 @@ class ChatController extends ChangeNotifier {
         uncertainInput != null ||
         _background ||
         session == null ||
-        text.trim().isEmpty) {
+        (text.trim().isEmpty && photos.isEmpty)) {
       return false;
     }
     final connection = connections.singleWhere(
       (c) => c['id'] == session.connectionId,
     );
+    if (photos.isNotEmpty &&
+        (!_supportsPhotos(connection) || !ChatPhoto.fitsDraft(photos))) {
+      error =
+          'These photos cannot be sent with the current model or exceed the attachment limit.';
+      notifyListeners();
+      return false;
+    }
     _outbox.add(
       QueuedFollowup(
         text,
         session,
         connection,
         model: replyModel(session),
+        photos: photos,
         captured: organization.captureInstructions(
           identityOf(session),
           fallback: session.systemPrompt,
@@ -954,6 +1067,15 @@ class ChatController extends ChangeNotifier {
         }
         _canonicalHeldOwners.remove(item);
         _foregroundHeld.remove(item);
+        if (result == _DispatchResult.stopped) {
+          if (!_uncertain.containsKey(item.session) &&
+              !unsavedChanges &&
+              _outbox
+                  .any((queued) => identical(queued.session, item.session))) {
+            _paused[item.session] = _stopQueueNotice;
+          }
+          break;
+        }
         if (result == _DispatchResult.dispatchedUnknown) {
           _uncertain[item.session] = item;
           _paused[item.session] =
@@ -1020,6 +1142,14 @@ class ChatController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    final directCancel = _directCancel;
+    if (directCancel != null && !directCancel.isCompleted) {
+      directCancel.complete();
+    }
+    _directCancel = null;
+    _directStreamSession = null;
+    _directStreamPreview = null;
+    _directStoppedByUser = false;
     unawaited(_canonical?.close());
     _poll?.cancel();
     _runUpdates.close();
@@ -1049,6 +1179,19 @@ class ChatController extends ChangeNotifier {
   }
 
   set pendingText(String? value) => _pendingText = value;
+
+  /// Photos for the currently selected conversation's in-flight input only.
+  List<ChatPhoto> get pendingPhotos {
+    final op = currentRun;
+    if (op != null &&
+        !current!.messages.any((m) => m.id == 'input-${op.key}')) {
+      return op.photos;
+    }
+    return identical(current, _dispatchingSession)
+        ? _preparing?.source.photos ?? const []
+        : const [];
+  }
+
   final RunClientFactory? runClientFactory;
   final bool _runDiscovery;
 
@@ -1061,8 +1204,59 @@ class ChatController extends ChangeNotifier {
   final _streamCursors = <String, BigInt>{};
   final _observationProblems = <String, String>{};
   final _statusFailures = <String, int>{};
+  final _syncReceived = <String>{};
   final _reportedActivity = <String, String>{};
   RunOperation? _dispatchRun;
+  Completer<void>? _directCancel;
+  ChatSession? _directStreamSession;
+  String? _directStreamPreview;
+  bool _directStoppedByUser = false;
+
+  bool _needsReceiptSync(RunOperation op) =>
+      !op.committed &&
+      !op.snapshot.terminal &&
+      op.runId == null &&
+      op.data['attempted'] == true;
+
+  int _pollLimit(RunOperation op) =>
+      _needsReceiptSync(op) && _syncReceived.contains(op.key) ? 6 : 3;
+
+  bool get _directStreaming =>
+      busy && _directCancel != null && !_directCancel!.isCompleted;
+
+  /// True while the currently selected conversation has an active, abortable
+  /// direct-model HTTP request in flight.
+  bool get canStopDirectReply =>
+      !_disposed &&
+      _directStreaming &&
+      identical(_directStreamSession, current);
+
+  /// True when starting a new conversation is safe, including while an
+  /// independent direct-model stream is running in another conversation.
+  bool get canStartNewSession =>
+      !_disposed &&
+      !loading &&
+      !changingConnection &&
+      !_loadFailed &&
+      !unsavedChanges &&
+      (!busy || _directStreaming);
+
+  /// Aborts the currently selected conversation's in-flight direct-model reply.
+  ///
+  /// Pauses any queued follow-ups for that conversation for user review and
+  /// never auto-resends or mutates unrelated conversations.
+  bool stopDirectReply() {
+    if (!canStopDirectReply) return false;
+    final session = _directStreamSession!;
+    _directStoppedByUser = true;
+    _paused[session] = _stopQueueNotice;
+    pauseQueue(_stopQueueNotice, session: session);
+    final cancel = _directCancel;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    notifyListeners();
+    return true;
+  }
+
   bool get _preparingReply =>
       busy && identical(_dispatchingSession, current) && _dispatchRun == null;
   String? get reportedActivity =>
@@ -1090,20 +1284,25 @@ class ChatController extends ChangeNotifier {
     if (op == null) return busy && identical(_dispatchingSession, current);
     if (op.snapshot.terminal || _awaitingRunDecision) return false;
     if (busy && identical(_dispatchingSession, current)) return true;
+    final failures = _statusFailures[op.key] ?? 0;
+    final limit = _pollLimit(op);
     return runPending &&
         (op.snapshot.state == RunState.queued ||
             op.snapshot.state == RunState.running ||
-            (_statusFailures[op.key] ?? 0) > 0) &&
-        (_statusFailures[op.key] ?? 0) <= 3;
+            _needsReceiptSync(op) ||
+            failures > 0) &&
+        failures <= limit;
   }
 
-  bool _canPoll(RunOperation op) =>
-      !op.committed &&
-      op.runId != null &&
-      !op.snapshot.terminal &&
-      (op.snapshot.state != RunState.unknown ||
-          (_statusFailures[op.key] ?? 0) > 0) &&
-      (_statusFailures[op.key] ?? 0) <= 3;
+  bool _canPoll(RunOperation op) {
+    if (op.committed || op.snapshot.terminal) return false;
+    final failures = _statusFailures[op.key] ?? 0;
+    if (failures > _pollLimit(op)) return false;
+    if (op.runId != null) {
+      return op.snapshot.state != RunState.unknown || failures > 0;
+    }
+    return op.data['attempted'] == true;
+  }
 
   void _statusUnavailable(ChatSession session, RunOperation op) {
     final failures = (_statusFailures[op.key] ?? 0) + 1;
@@ -1118,13 +1317,54 @@ class ChatController extends ChangeNotifier {
     _schedulePoll();
   }
 
+  void _syncUnavailable(
+    ChatSession session,
+    RunOperation op, {
+    bool receivedOnServer = false,
+    bool manual = false,
+  }) {
+    if (receivedOnServer) {
+      final newlyConfirmed = _syncReceived.add(op.key);
+      final previous = _statusFailures[op.key] ?? 0;
+      final limit = _pollLimit(op);
+      final failures =
+          newlyConfirmed || (manual && previous > limit) ? 1 : previous + 1;
+      _statusFailures[op.key] = failures;
+      if (failures <= limit) {
+        _observationProblems[op.key] =
+            'Message received. Refreshing chat for your reply';
+        _recoveryPauses[session] =
+            'Syncing your reply before queued messages continue.';
+      } else {
+        _observationProblems[op.key] =
+            'Message received, but the reply is not ready yet. Tap Refresh to sync again; your message will not be sent again.';
+        _recoveryPauses[session] =
+            'Sync your reply before resuming queued messages.';
+      }
+    } else {
+      final failures = (_statusFailures[op.key] ?? 0) + 1;
+      _statusFailures[op.key] = failures;
+      if (failures <= _pollLimit(op)) {
+        _observationProblems[op.key] = 'Refreshing chat to sync your reply';
+        _recoveryPauses[session] =
+            'Syncing your reply before queued messages continue.';
+      } else {
+        _observationProblems[op.key] =
+            'Could not sync your reply yet. Tap Refresh to sync again; your message will not be sent again.';
+        _recoveryPauses[session] =
+            'Sync your reply before resuming queued messages.';
+      }
+    }
+    _schedulePoll();
+  }
+
   String? get runObservationProblem => _observationProblems[currentRun?.key];
 
   // Only call after a validated original-run status GET, never a control ACK.
   // Recovery belongs to the existing poll owner, not to the UI that read it.
   void _statusObserved(RunOperation op, {required bool Function() isCurrent}) {
     if (!isCurrent()) throw StateError('Stale observation');
-    if (op.snapshot.data.containsKey('pending_controls')) {
+    if (op.runId != null && op.snapshot.data.containsKey('pending_controls')) {
       final controls = PendingControlsSnapshot.fromJson(
         ControlScope(
           sourceId: op.localId,
@@ -1140,6 +1380,7 @@ class ChatController extends ChangeNotifier {
       }
     }
     _statusFailures.remove(op.key);
+    _syncReceived.remove(op.key);
     _observationProblems.remove(op.key);
     // This does not grant dispatch authority or remove intentional queue pauses.
     _schedulePoll();
@@ -1155,10 +1396,17 @@ class ChatController extends ChangeNotifier {
           : _awaitingRunDecision
               ? 'Your decision is needed'
               : runObservationProblem != null
-                  ? ((_statusFailures[currentRun?.key] ?? 0) <= 3 &&
-                          currentRun?.runId != null
-                      ? 'Reconnecting to check your reply'
-                      : 'Check your message’s status')
+                  ? ((_statusFailures[currentRun?.key] ?? 0) <=
+                              (currentRun == null
+                                  ? 3
+                                  : _pollLimit(currentRun!)) &&
+                          (currentRun?.runId != null ||
+                              (currentRun != null &&
+                                  _needsReceiptSync(currentRun!)))
+                      ? runObservationProblem!
+                      : currentRun != null && _needsReceiptSync(currentRun!)
+                          ? 'Refresh chat to sync your reply'
+                          : 'Check your message’s status')
                   : switch (currentRun?.snapshot.state) {
                       RunState.queued => 'Waiting for its turn',
                       RunState.running => 'Working on your reply',
@@ -1176,7 +1424,11 @@ class ChatController extends ChangeNotifier {
                     };
   String? get streamingText =>
       canonical?.streamText ??
-      (runPending ? _streamText[currentRun?.key] : null);
+      (runPending
+          ? _streamText[currentRun?.key]
+          : (identical(current, _directStreamSession)
+              ? _directStreamPreview
+              : null));
 
   /// Observations from the existing activity attachment, never a second stream
   /// or inference. Only an authoritative status read can settle the journal.
@@ -1559,6 +1811,7 @@ class ChatController extends ChangeNotifier {
       if (retry != null) {
         await retry();
         _canonicalSaveRetry = null;
+        unsavedChanges = _canonicalQueueSaveRetry != null;
         _scheduleSelectedQueue();
         return;
       }
@@ -1951,10 +2204,14 @@ class ChatController extends ChangeNotifier {
       for (final op in runs.values) {
         if (!op.committed &&
             !op.snapshot.terminal &&
-            op.runId != null &&
-            (_statusFailures[op.key] ?? 0) > 3) {
+            (op.runId != null || op.data['attempted'] == true) &&
+            (_statusFailures[op.key] ?? 0) > _pollLimit(op)) {
           _statusFailures[op.key] = 1;
-          _observationProblems[op.key] = 'Reconnecting to check your reply';
+          _observationProblems[op.key] = op.runId != null
+              ? 'Reconnecting to check your reply'
+              : _syncReceived.contains(op.key)
+                  ? 'Message received. Refreshing chat for your reply'
+                  : 'Refreshing chat to sync your reply';
         }
       }
     }
@@ -1982,13 +2239,13 @@ class ChatController extends ChangeNotifier {
         .where(_canPoll)
         .map((op) => _statusFailures[op.key] ?? 0)
         .reduce((a, b) => a < b ? a : b);
-    _poll =
-        Timer(Duration(seconds: failures == 0 ? 2 : 1 << failures), () async {
+    final delaySeconds = failures == 0 ? 2 : min(1 << failures, 8);
+    _poll = Timer(Duration(seconds: delaySeconds), () async {
       for (final session in sessions.toList()) {
         if (_runsPaused || _disposed) break;
         final op = runs[session.id];
         if (op != null && _canPoll(op)) {
-          await checkRunStatus(sessionId: session.id);
+          await checkRunStatus(sessionId: session.id, automatic: true);
         }
       }
       _schedulePoll();
@@ -2049,8 +2306,11 @@ class ChatController extends ChangeNotifier {
   Future<void> _reconcile(
     ChatSession session,
     Map<String, dynamic> connection,
-    RunOperation op,
-  ) async {
+    RunOperation op, {
+    String? inputMessageId,
+    String? replyMessageId,
+    DateTime? replyTimestamp,
+  }) async {
     final generation = _runsGeneration;
     bool isCurrent() =>
         generation == _runsGeneration && _active(session, connection, op);
@@ -2060,6 +2320,8 @@ class ChatController extends ChangeNotifier {
       _streamText.remove(op.key);
       _streamCursors.remove(op.key);
       _observationProblems.remove(op.key);
+      _statusFailures.remove(op.key);
+      _syncReceived.remove(op.key);
     }
     if (!_runUpdates.isClosed) _runUpdates.add(snapshot);
     if (!_scopedRunUpdates.isClosed) {
@@ -2099,19 +2361,25 @@ class ChatController extends ChangeNotifier {
       final marker = 'run-${op.key}';
       if (!session.messages.any((m) => m.id == marker)) {
         final now = DateTime.now().toUtc().toIso8601String();
+        final replyIso = replyTimestamp?.toUtc().toIso8601String() ?? now;
         session.messages.addAll([
           ChatMessage(
             role: 'user',
             content: op.input,
+            photos: op.photos,
             id: 'input-${op.key}',
-            metadata: {'timestamp': now},
+            metadata: {
+              'timestamp': now,
+              if (inputMessageId != null) 'serverMessageId': inputMessageId,
+            },
           ),
           ChatMessage(
             role: 'model',
             content: snapshot.output,
             id: marker,
             metadata: {
-              'timestamp': now,
+              'timestamp': replyIso,
+              if (replyMessageId != null) 'serverMessageId': replyMessageId,
               if (snapshot.output.trim().isNotEmpty)
                 'authoritativeCompletion': true,
             },
@@ -2171,9 +2439,142 @@ class ChatController extends ChangeNotifier {
     if (isCurrent()) notifyListeners();
   }
 
+  /// Refreshes server session history for an attempted run whose admission ACK
+  /// was lost, matching the pending input by string match to recover a missing
+  /// run ID or completed reply without ever resending the prompt.
+  ///
+  /// Returns `true` when a valid `run_id` was recovered while the reply is
+  /// still in progress so the caller can immediately poll `/v1/runs/{run_id}`.
+  Future<bool> _syncAttemptedRun(
+    ChatSession session,
+    Map<String, dynamic> connection,
+    RunOperation op,
+    RunClient client, {
+    required bool Function() isCurrent,
+    required bool manual,
+  }) async {
+    final pendingPhotos = op.photos;
+    final knownPhotoUrls = {
+      for (final photo in pendingPhotos) photo.dataUrl,
+      for (final message in session.messages)
+        for (final photo in message.photos) photo.dataUrl,
+    }.lookup;
+    final matchInlinePhotos = pendingPhotos.isNotEmpty ||
+        session.messages.any((m) => m.photos.isNotEmpty);
+    final rows = <Map<String, dynamic>>[];
+    final seen = <Object>{};
+    var offset = 0;
+    for (var pages = 0;; pages++) {
+      if (pages == 256) {
+        throw StateError('History exceeds the bounded sync window');
+      }
+      final page = await client.sessionMessages(
+        op,
+        offset: offset,
+        limit: matchInlinePhotos ? 20 : 100,
+        matchInlinePhotos: matchInlinePhotos,
+        isCurrent: isCurrent,
+      );
+      if (!isCurrent() || page.sessionId != op.sessionId) {
+        throw StateError('Session identity changed');
+      }
+      final pagination = page.pagination;
+      final returned = pagination['returned'] as int? ?? page.messages.length;
+      final limit = pagination['limit'] as int? ?? 100;
+      for (final row in page.messages) {
+        final id = row['id'];
+        if (id is! String && id is! int || seen.add(id!)) {
+          rows.add(matchInlinePhotos
+              ? retainKnownRunPhotoUrls(row, knownPhotoUrls)
+              : row);
+        }
+      }
+      offset += returned;
+      final more = pagination['has_more'];
+      if (returned == 0 || (more is bool ? !more : returned < limit)) break;
+    }
+    if (!isCurrent()) return false;
+    final match = matchAttemptedRunInHistory(
+      existingMessages: session.messages,
+      pendingInput: op.input,
+      pendingPhotos: pendingPhotos,
+      rawRows: rows,
+    );
+    switch (match.status) {
+      case RunHistorySyncStatus.matchedReply:
+        if (match.recoveredRunId != null && op.runId == null) {
+          op.data['run'] = match.recoveredRunId;
+        }
+        if (match.precedingMessages.isNotEmpty) {
+          session.messages.addAll(match.precedingMessages);
+        }
+        op.data['snapshot'] = {
+          if (op.runId != null) 'run_id': op.runId,
+          'status': 'completed',
+          'output': match.replyText!,
+        };
+        try {
+          await _ledger.save(op, isCurrent: isCurrent);
+        } catch (_) {
+          // A durability failure must not discard the answer already synced.
+          op.data['journalDirty'] = true;
+        }
+        if (!isCurrent()) return false;
+        _statusObserved(op, isCurrent: isCurrent);
+        await _reconcile(
+          session,
+          connection,
+          op,
+          inputMessageId: match.matchedUserMessageId,
+          replyMessageId: match.matchedReplyMessageId,
+          replyTimestamp: match.replyTimestamp,
+        );
+        if (match.trailingMessages.isNotEmpty &&
+            isCurrent() &&
+            op.committed &&
+            !unsavedChanges) {
+          session.messages.addAll(match.trailingMessages);
+          try {
+            await persist();
+          } catch (_) {
+            if (!isCurrent()) return false;
+            unsavedChanges = true;
+            error =
+                'Updated history could not be saved. Try saving again; nothing was sent.';
+          }
+        }
+        return false;
+      case RunHistorySyncStatus.matchedUserPending:
+        if (match.recoveredRunId != null && op.runId == null) {
+          op.data['run'] = match.recoveredRunId;
+          await _ledger.save(op, isCurrent: isCurrent);
+          if (!isCurrent()) return false;
+          _syncReceived.remove(op.key);
+          return true;
+        }
+        _syncUnavailable(
+          session,
+          op,
+          receivedOnServer: true,
+          manual: manual,
+        );
+        return false;
+      case RunHistorySyncStatus.notFound:
+      case RunHistorySyncStatus.diverged:
+        _syncUnavailable(
+          session,
+          op,
+          receivedOnServer: false,
+          manual: manual,
+        );
+        return false;
+    }
+  }
+
   Future<void> checkRunStatus({
     String? sessionId,
     bool acknowledgeUnknown = false,
+    bool automatic = false,
   }) async {
     if (_disposed || _runsPaused || busy) return;
     final session =
@@ -2193,7 +2594,7 @@ class ChatController extends ChangeNotifier {
         if (op.data['authorityEpoch'] == c['authorityEpoch']) return true;
         const problem =
             'This reply belongs to a removed or replaced connection. Nothing was sent again.';
-        _statusFailures[op.key] = 4;
+        _statusFailures[op.key] = _pollLimit(op) + 1;
         _observationProblems[op.key] = problem;
         _recoveryPauses[session] = problem;
         if (identical(current, session)) error = problem;
@@ -2214,13 +2615,20 @@ class ChatController extends ChangeNotifier {
       _rememberRunFeatures(c, client);
       if (op.runId == null) {
         if (op.data['attempted'] == true) {
-          _observationProblems[op.key] =
-              'Could not confirm receipt of your message. This server cannot look it up without its reply ID. Check the original session; nothing will be sent again.';
-          return;
+          final recoveredRunId = await _syncAttemptedRun(
+            session,
+            c,
+            op,
+            client,
+            isCurrent: isCurrent,
+            manual: !automatic,
+          );
+          if (!recoveredRunId || !isCurrent()) return;
+        } else {
+          // A prepared operation that provably never reached dispatch may still
+          // be sent by an explicit user action. Uncertain sends never are.
+          await client.submit(op, _ledger, isCurrent: isCurrent);
         }
-        // A prepared operation that provably never reached dispatch may still
-        // be sent by an explicit user action. Uncertain sends never are.
-        await client.submit(op, _ledger, isCurrent: isCurrent);
       }
       if (op.runId != null) {
         if (acknowledgeUnknown) {
@@ -2242,7 +2650,7 @@ class ChatController extends ChangeNotifier {
         await _reconcile(session, c, op);
       }
       error ??= op.runId == null
-          ? 'Admission saved; outcome unknown. Reconnect without sending again.'
+          ? 'Admission saved; outcome unknown. Refresh without sending again.'
           : null;
     } catch (_) {
       final connection =
@@ -2261,9 +2669,11 @@ class ChatController extends ChangeNotifier {
       }
       if (op.runId != null) {
         _statusUnavailable(session, op);
+      } else if (op.data['attempted'] == true) {
+        _syncUnavailable(session, op, manual: !automatic);
       } else {
         _observationProblems[op.key] =
-            'Could not confirm receipt of your message. Keep the original connection; nothing was sent again.';
+            'Could not reach the server to send your message. Keep the original connection and try again.';
       }
     } finally {
       client?.close();
@@ -2284,7 +2694,8 @@ class ChatController extends ChangeNotifier {
   ) async {
     if (connection['type'] != 'hermes') return null;
     // An injected direct-core test hook must not bypass Android's native policy.
-    if (!_runDiscovery && !usesRunStatusSync) return null;
+    final photos = permission.source.photos;
+    if (!_runDiscovery && !usesRunStatusSync && photos.isEmpty) return null;
     final previous = runs[session.id];
     final generation = _runsGeneration;
     bool isCurrent() =>
@@ -2300,6 +2711,11 @@ class ChatController extends ChangeNotifier {
       final supported = await client.discover();
       _rememberRunFeatures(connection, client);
       if (!isCurrent()) throw StateError('Stale run');
+      if (photos.isNotEmpty && !client.photosSupported) {
+        throw const ProviderException(
+          'The original Hermes API did not verify photo input. The photo message is held.',
+        );
+      }
       if (!supported) {
         if (usesRunStatusSync) {
           throw const ProviderException(
@@ -2323,6 +2739,7 @@ class ChatController extends ChangeNotifier {
         local: session.id,
         existingSessionId: session.remoteSessionId,
         input: text,
+        photos: photos,
         model: session.model,
         provider: session.upstreamProvider,
         instructions: permission.source.captured.instructions,
@@ -2530,10 +2947,16 @@ class ChatController extends ChangeNotifier {
   bool get readOnly =>
       _loadFailed || (current != null && isSessionReadOnly(current!));
 
-  void _checkMutation(String id, {bool changesConnection = true}) {
+  void _checkMutation(
+    String id, {
+    bool changesConnection = true,
+    bool allowDuringDirectStream = false,
+  }) {
+    final busyBlocked = busy &&
+        !(allowDuringDirectStream && _directStreaming && !unsavedChanges);
     if (_disposed ||
         loading ||
-        busy ||
+        busyBlocked ||
         changingConnection ||
         _loadFailed ||
         (changesConnection &&
@@ -2667,7 +3090,11 @@ class ChatController extends ChangeNotifier {
       }
     }
     // A new chat leaves the accepted edit's original source/session intact.
-    _checkMutation(c['id'] as String, changesConnection: false);
+    _checkMutation(
+      c['id'] as String,
+      changesConnection: false,
+      allowDuringDirectStream: true,
+    );
     // Starting a new-chat transition spends native input/control authority even
     // when its subsequent history write fails and the old chat remains visible.
     if (identical(current, _canonicalSession)) _canonical?.revokeInput();
@@ -2741,12 +3168,32 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void>? _persistTail;
+  int _persistVersion = 0;
+
   Future<void> persist() async {
     if (_loadFailed) {
       throw StateError('Saved data must be recovered before writing');
     }
-    await store.saveChats(sessions.map((s) => s.toJson()).toList());
-    unsavedChanges = false;
+    final previous = _persistTail;
+    final done = Completer<void>();
+    _persistTail = done.future;
+    try {
+      if (previous != null) await previous;
+      if (_loadFailed) {
+        throw StateError('Saved data must be recovered before writing');
+      }
+      final version = ++_persistVersion;
+      await store.saveChats(sessions.map((s) => s.toJson()).toList());
+      if (version == _persistVersion &&
+          _canonicalQueueSaveRetry == null &&
+          _canonicalSaveRetry == null) {
+        unsavedChanges = false;
+      }
+    } finally {
+      if (identical(_persistTail, done.future)) _persistTail = null;
+      done.complete();
+    }
   }
 
   Future<void> retrySave() async {
@@ -2917,12 +3364,73 @@ class ChatController extends ChangeNotifier {
     return true;
   }
 
+  /// Persists the truthful outcome of a user-stopped direct-model stream.
+  ///
+  /// Partial output is kept with explicit incomplete metadata and is never
+  /// marked as an authoritative completion or unread alert. When no text
+  /// arrived before stopping, no fake reply is inserted and the prepared input
+  /// is discarded (failing closed into [_uncertain] if storage discard fails).
+  Future<void> _completeStoppedDirectReply(
+    ChatSession session, {
+    required String input,
+    required String partialText,
+    required QueuedFollowup source,
+    Map<String, dynamic> metadata = const {},
+  }) async {
+    if (partialText.trim().isNotEmpty) {
+      final now = DateTime.now().toUtc().toIso8601String();
+      session.messages.addAll([
+        ChatMessage(
+          role: 'user',
+          content: input,
+          metadata: {'timestamp': now},
+        ),
+        ChatMessage(
+          role: 'model',
+          content: partialText,
+          id: source.replyId,
+          metadata: {
+            ...ReportedUsage.fromMetadata(metadata).toMetadata(),
+            'timestamp': parseMessageTimestamp(metadata['timestamp'])
+                    ?.toIso8601String() ??
+                now,
+            'stoppedByUser': true,
+            'incomplete': true,
+          },
+        ),
+      ]);
+      _terminalProblems[session] =
+          'Stopped. Partial reply kept and may be incomplete. Nothing was resent.';
+      try {
+        await persist();
+        await _clearSavedPrepared();
+      } catch (_) {
+        unsavedChanges = true;
+        pauseQueue(
+          'Queue paused until the response is saved. Then choose Resume.',
+          allSources: true,
+        );
+        error =
+            'Stopped reply could not be saved. Keep this conversation open and try saving again before closing Saathi.';
+      }
+      return;
+    }
+    _terminalProblems[session] =
+        'Reply stopped before any text arrived. Nothing was resent.';
+    if (!await _discardPrepared(source)) {
+      _uncertain[session] = source;
+      _paused[session] =
+          'The held input could not be removed from storage. Try abandoning it or start a new conversation; nothing will be sent again.';
+    }
+  }
+
   // Only the drain may bypass public FIFO admission for its captured head.
   Future<_DispatchResult> _dispatch(
     String text, {
     QueuedFollowup? source,
   }) async {
     final session = source?.session ?? current;
+    final photos = source?.photos ?? const <ChatPhoto>[];
     if (_disposed ||
         _loadFailed ||
         _quarantinedInputs.contains(session) ||
@@ -2935,7 +3443,7 @@ class ChatController extends ChangeNotifier {
         organizationBlocked ||
         unsavedChanges ||
         session == null ||
-        text.trim().isEmpty) {
+        (text.trim().isEmpty && photos.isEmpty)) {
       return _DispatchResult.notDispatched;
     }
     final found = connections.where((c) => c['id'] == session.connectionId);
@@ -2946,6 +3454,9 @@ class ChatController extends ChangeNotifier {
       return _DispatchResult.notDispatched;
     }
     final connection = source?.connection ?? found.single;
+    if (photos.isNotEmpty && !_supportsPhotos(connection)) {
+      return _DispatchResult.notDispatched;
+    }
     final permission = _DispatchPermission(
       source ??
           QueuedFollowup(
@@ -3019,14 +3530,70 @@ class ChatController extends ChangeNotifier {
       }
       _preparing = null;
       dispatched = true;
-      final result = await core.sendMessage(text);
+      final cancel = Completer<void>();
+      _directCancel = cancel;
+      _directStreamSession = session;
+      _directStreamPreview = null;
+      _directStoppedByUser = false;
+      notifyListeners();
+      final buffer = StringBuffer();
+      final previewBuffer = StringBuffer();
+      var streamMetadata = const <String, dynamic>{};
+      try {
+        await for (final chunk in core.streamMessage(
+          text,
+          cancelTrigger: cancel.future,
+        )) {
+          if (chunk.metadata.isNotEmpty) {
+            streamMetadata = chunk.metadata;
+          }
+          if (chunk.text.isNotEmpty) {
+            buffer.write(chunk.text);
+            final remaining = maxStreamPreviewLength - previewBuffer.length;
+            if (remaining > 0) {
+              previewBuffer.write(
+                chunk.text.length <= remaining
+                    ? chunk.text
+                    : chunk.text.substring(0, remaining),
+              );
+              _directStreamPreview = previewBuffer.toString();
+              notifyListeners();
+            }
+          }
+        }
+      } on RequestCancelledException {
+        if (_disposed) {
+          responseCompleted = true;
+          return _DispatchResult.stopped;
+        }
+        if (_directStoppedByUser) {
+          _directStreamPreview = null;
+          _directStreamSession = null;
+          _directCancel = null;
+          _directStoppedByUser = false;
+          responseCompleted = true;
+          await _completeStoppedDirectReply(
+            session,
+            input: text,
+            partialText: buffer.toString(),
+            source: permission.source,
+            metadata: streamMetadata,
+          );
+          return _DispatchResult.stopped;
+        }
+        rethrow;
+      }
+      _directStreamPreview = null;
+      _directStreamSession = null;
+      _directCancel = null;
+      _directStoppedByUser = false;
       responseCompleted = true;
       await _completeReply(
         session,
         input: text,
-        text: result.text,
+        text: buffer.toString(),
         replyId: permission.source.replyId,
-        metadata: result.metadata,
+        metadata: streamMetadata,
       );
       return _DispatchResult.completed;
     } on ProviderException catch (e) {
@@ -3039,9 +3606,11 @@ class ChatController extends ChangeNotifier {
         final op = runs[session.id]!;
         if (op.runId != null && !op.snapshot.terminal) {
           _statusUnavailable(session, op);
+        } else if (op.data['attempted'] == true) {
+          _syncUnavailable(session, op);
         } else {
           _observationProblems[op.key] =
-              'Could not confirm receipt of your message. Check the original session; your message will not be sent again.';
+              'Could not reach the server to send your message. Keep the original connection and try again.';
           _paused[session] =
               'Check your message before resuming queued messages.';
         }
@@ -3055,6 +3624,12 @@ class ChatController extends ChangeNotifier {
     } finally {
       if (identical(_preparing, permission)) _preparing = null;
       if (identical(_dispatchingSession, session)) _dispatchingSession = null;
+      if (identical(_directStreamSession, session)) {
+        _directStreamSession = null;
+        _directStreamPreview = null;
+        _directCancel = null;
+      }
+      _directStoppedByUser = false;
       _dispatchRun = null;
       core?.close();
       busy = false;
@@ -3063,6 +3638,11 @@ class ChatController extends ChangeNotifier {
         _uncertain[session] = permission.source;
         _paused[session] =
             'Outcome unknown. The last request may have executed. It will not be sent again. Start a new conversation safely, or explicitly abandon this held outbox.';
+      }
+      if (!_draining &&
+          !_uncertain.containsKey(session) &&
+          !_outbox.any((item) => identical(item.session, session))) {
+        _paused.remove(session);
       }
       if (!_draining && unsavedChanges && runs[session.id] == null) {
         pauseQueue(
