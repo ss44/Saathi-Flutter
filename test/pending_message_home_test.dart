@@ -7,7 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:saathi/agent_runs/run_client.dart';
-import 'package:saathi/storage/saathi_store.dart';
+import 'ui/controller_failure_test.dart' show FailingStore;
 import 'package:saathi/ui/chat_controller.dart';
 import 'package:saathi/ui/chat_home.dart';
 import 'package:saathi/ui/busy_thinking.dart';
@@ -15,6 +15,7 @@ import 'agent_runs_test.dart' show capabilities;
 
 class FlowFixture {
   late ChatController c;
+  late FailingStore store;
   late Completer<void> admission;
   Completer<void>? discovery;
   bool lostAck = false, unavailable = false;
@@ -31,10 +32,8 @@ class FlowFixture {
     await t.runAsync(() async {
       admission = Completer<void>();
       SharedPreferences.setMockInitialValues({});
-      c = ChatController(
-          SaathiStore(
-              preferences: await SharedPreferences.getInstance(),
-              secrets: MemorySecrets()),
+      store = FailingStore(await SharedPreferences.getInstance());
+      c = ChatController(store,
           runClientFactory: (root, key) =>
               RunClient(root, key, client: MockClient((r) async {
                 if (r.url.path.endsWith('capabilities')) {
@@ -178,6 +177,7 @@ void main() {
         cursor: '4');
     await t.pump();
     expect(find.byType(BusyThinking), findsNothing);
+    expect(find.text('Finished search'), findsOneWidget);
     f.status = 'completed';
     await t.runAsync(() => f.c.checkRunStatus());
     await t.pump();
@@ -190,6 +190,69 @@ void main() {
     await t.runAsync(subscription.cancel);
     await f.close(t);
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  for (final terminal in ['interrupted', 'cancelled', 'failed']) {
+    testWidgets('keeps a streamed partial reply after $terminal', (t) async {
+      final f = FlowFixture()..status = 'running';
+      await f.mount(t);
+      final scopes = <ScopedRunSnapshot>[];
+      final subscription = f.c.scopedRunSnapshots.listen(scopes.add);
+      f.admission.complete();
+      await t.runAsync(() => f.c.send('original prompt'));
+      f.c.observeRunEvent(
+          scopes.last,
+          {
+            'event': 'message.delta',
+            'run_id': 'original',
+            'delta': 'Unfinished answer',
+          },
+          cursor: '1');
+      expect(f.c.submit('follow-up'), isTrue);
+      // An overflowing fragment must not leave a gap that a later suffix fills.
+      f.c.observeRunEvent(
+          scopes.last,
+          {
+            'event': 'message.delta',
+            'run_id': 'original',
+            'delta': 'x' * ChatController.maxStreamPreviewLength,
+          },
+          cursor: '2');
+      f.c.observeRunEvent(
+          scopes.last,
+          {
+            'event': 'message.delta',
+            'run_id': 'original',
+            'delta': 'out of context',
+          },
+          cursor: '3');
+      f.store.fail = terminal == 'interrupted';
+      f.status = terminal;
+      await t.runAsync(() => f.c.checkRunStatus());
+      await t.pump();
+      final messages = f.c.current!.messages;
+      expect(messages.map((m) => m.content),
+          ['original prompt', 'Unfinished answer']);
+      if (f.store.fail) {
+        expect(f.c.unsavedChanges, isTrue);
+        expect(f.c.currentRun!.committed, isFalse);
+        f.store.fail = false;
+        await t.runAsync(f.c.retrySave);
+      }
+      await t.runAsync(f.c.checkRunStatus);
+      final saved = await t.runAsync(f.store.load);
+      final restored = ChatSession.fromJson(saved!.chats.single);
+      expect(restored.messages.map((m) => m.id), messages.map((m) => m.id));
+      expect(restored.messages.last.content, 'Unfinished answer');
+      expect(restored.messages.last.metadata['incomplete'], true);
+      expect(messages.last.metadata['incomplete'], true);
+      expect(messages.last.metadata['authoritativeCompletion'], isNull);
+      expect(find.text('Partial reply'), findsOneWidget);
+      expect(f.c.queueStatus, isNotNull);
+      expect(f.posts, 1);
+      await t.runAsync(subscription.cancel);
+      await f.close(t);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+  }
 
   testWidgets('lost HTTP acknowledgement never resends even on status action',
       (t) async {

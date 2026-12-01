@@ -1620,6 +1620,11 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                                     child: MessageView(
                                                       key: ValueKey(
                                                           '${session.id}-$i'),
+                                                      incomplete: session
+                                                                  .messages[i]
+                                                                  .metadata[
+                                                              'incomplete'] ==
+                                                          true,
                                                       activityText:
                                                           precedingHistoryActivity(
                                                                 session
@@ -1722,44 +1727,49 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                                   onCancelPending: () =>
                                                       c.cancelQueued(item),
                                                 ),
-                                              if (c.streamingText?.isNotEmpty ??
-                                                  false)
-                                                MessageView(
-                                                  text: c.streamingText!,
-                                                  user: false,
-                                                ),
-                                              if (thinking &&
-                                                  (c.streamingText?.isEmpty ??
-                                                      true))
-                                                Padding(
-                                                  padding: EdgeInsets.symmetric(
-                                                    vertical: 18,
-                                                  ),
-                                                  child: Column(
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
-                                                    children: [
-                                                      const BusyThinking(
-                                                          busy: true),
-                                                      if (defaultTargetPlatform !=
-                                                              TargetPlatform
-                                                                  .android ||
-                                                          c.runObservationProblem !=
-                                                              null)
-                                                        Text(c.pendingStatus,
-                                                            key: const Key(
-                                                                'pending-status')),
-                                                      if (c.reportedActivity !=
-                                                              null &&
-                                                          c.runObservationProblem ==
-                                                              null)
-                                                        Text(
-                                                            c.reportedActivity!,
-                                                            key: const Key(
-                                                                'reported-activity')),
-                                                    ],
-                                                  ),
+                                              if (thinking ||
+                                                  (c.streamingText
+                                                          ?.isNotEmpty ??
+                                                      false))
+                                                Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    if (c.streamingText
+                                                            ?.isNotEmpty ??
+                                                        false)
+                                                      MessageView(
+                                                          text:
+                                                              c.streamingText!,
+                                                          user: false)
+                                                    else
+                                                      Padding(
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                                vertical: 18),
+                                                        child: Column(
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .start,
+                                                          children: [
+                                                            const BusyThinking(
+                                                                busy: true),
+                                                            if (transcriptShowsPendingStatus)
+                                                              Text(c.pendingStatus,
+                                                                  key: const Key(
+                                                                      'pending-status')),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                    if (c.reportedActivity !=
+                                                            null &&
+                                                        c.runObservationProblem ==
+                                                            null)
+                                                      Text(c.reportedActivity!,
+                                                          key: const Key(
+                                                              'reported-activity')),
+                                                  ],
                                                 ),
                                             ],
                                           ),
@@ -2607,6 +2617,7 @@ class MessageView extends StatefulWidget {
     this.usage,
     this.contextMetadata,
     this.photos = const [],
+    this.incomplete = false,
     this.pending = false,
     this.onCancelPending,
     this.onOpenLink,
@@ -2614,6 +2625,7 @@ class MessageView extends StatefulWidget {
   final String text;
   final bool user;
   final bool pending;
+  final bool incomplete;
   final List<ChatPhoto> photos;
   final VoidCallback? onCancelPending;
 
@@ -2819,6 +2831,9 @@ class _MessageViewState extends State<MessageView> {
                                       .onSecondaryContainer),
                             )
                         ] else ...[
+                          if (widget.incomplete)
+                            Text('Partial reply',
+                                style: Theme.of(context).textTheme.labelMedium),
                           if (widget.answerBuilder case final wrap?)
                             wrap(markdown!)
                           else
@@ -2840,7 +2855,9 @@ class _MessageViewState extends State<MessageView> {
                             padding: const EdgeInsets.only(top: 14),
                             child: Text(
                               widget.activityText ??
-                                  'Activity · Response received\nOnly observable status is shown. No private reasoning.',
+                                  (widget.incomplete
+                                      ? 'Activity · Reply ended before completion'
+                                      : 'Activity · Response received\nOnly observable status is shown. No private reasoning.'),
                               style: TextStyle(
                                   fontSize: 12,
                                   color: Theme.of(context)
