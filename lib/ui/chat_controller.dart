@@ -3304,7 +3304,9 @@ class ChatController extends ChangeNotifier {
         _loadFailed ||
         changingConnection ||
         busy ||
-        !sessions.contains(session)) return;
+        !sessions.contains(session)) {
+      return;
+    }
     if (_preparedInputs.containsKey(session.id)) {
       throw StateError(
           'Resolve or explicitly discard held input before deleting this conversation');
