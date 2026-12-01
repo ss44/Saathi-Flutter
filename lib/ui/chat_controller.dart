@@ -1982,9 +1982,19 @@ class ChatController extends ChangeNotifier {
     SaathiCore? core;
     RunClient? client;
     try {
-      core = await coreFor(connection);
+      final key =
+          await store.readConnectionSecret(connection['id'] as String) ?? '';
       if (!valid()) throw StateError('Connection changed');
-      client = await _runClient(connection, isCurrent: valid);
+      client = _runClientWithKey(connection, key);
+      final operation = refreshTarget == null ? null : runs[refreshTarget.id];
+      if (operation != null) {
+        client.bind(operation);
+        if (operation.sessionId != remote.id) {
+          throw StateError('Original run session required');
+        }
+      }
+      core = coreFactory();
+      core.addProvider(config(connection, key));
       final supported = await client.discover();
       if (!valid()) throw StateError('Connection changed');
       if (!supported) {
@@ -2338,6 +2348,10 @@ class ChatController extends ChangeNotifier {
     if (!isCurrent()) {
       throw StateError('Connection changed');
     }
+    return _runClientWithKey(connection, key);
+  }
+
+  RunClient _runClientWithKey(Map<String, dynamic> connection, String key) {
     return (runClientFactory ?? ((root, key) => RunClient(root, key)))(
       connection['url'] as String? ?? 'http://127.0.0.1:8642',
       key,

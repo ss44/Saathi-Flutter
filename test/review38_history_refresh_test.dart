@@ -271,18 +271,28 @@ void main() {
         ChatSession(id: 'local', connectionId: 'original', model: 'model');
     c.sessions.add(session);
     c.select(session);
-    final op = RunOperation({
-      'local': session.id,
-      'key': 'key',
-      'session': 'external',
-      'authorityEpoch': c.connections.single['authorityEpoch'],
-    });
+    final client = RunClient('https://original.example', 'fixture');
+    addTearDown(client.close);
+    final op = await client.prepare(RunLedger(f.store.secrets),
+        local: session.id,
+        existingSessionId: 'external',
+        input: 'Original input',
+        model: 'model',
+        instructions: '',
+        history: [],
+        authorityEpoch: c.connections.single['authorityEpoch']);
     c.runs[session.id] = op;
     expect(c.canRefreshTranscript, isFalse);
     await c.refreshTranscript(c.transcriptRefreshOwner);
     expect(f.requests, isEmpty);
     op.data['committed'] = true;
     expect(c.canRefreshTranscript, isTrue);
+    final originalScope = op.data['scope'];
+    op.data['scope'] = '0' * 64;
+    await c.refreshTranscript(c.transcriptRefreshOwner);
+    expect(f.requests, isEmpty);
+    expect(session.messages, isEmpty);
+    op.data['scope'] = originalScope;
     await c.refreshTranscript(c.transcriptRefreshOwner);
     expect(f.reads, 1);
     expect(c.sessions, [session]);
