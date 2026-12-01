@@ -12,10 +12,10 @@ import '../chat_organization/reported_usage.dart';
 import '../agent_activity/activity_owner.dart';
 import '../agent_activity/activity_strip.dart';
 import '../agent_activity/activity_model.dart';
-import '../core/saathi_core.dart' show ProviderException, RemoteSession;
+import '../core/saathi_core.dart' show ChatPhoto, ProviderException, RemoteSession;
 import 'remote_sessions.dart';
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/semantics.dart';
@@ -38,18 +38,30 @@ import 'markdown_theme.dart';
 import 'conversation_servers.dart';
 import 'prompt_optimizer.dart';
 import 'growing_message_input.dart';
+import 'chat_photos.dart';
+import 'send_action_group.dart';
 
 class ChatHome extends StatefulWidget {
   const ChatHome({
     super.key,
     required this.controller,
+    this.pickPhoto = pickChatPhoto,
   });
   final ChatController controller;
+
+  /// The device picker boundary. Cancellation returns null.
+  final Future<ChatPhoto?> Function() pickPhoto;
   @override
   State<ChatHome> createState() => _ChatHomeState();
 }
 
 class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
+  static const _sharedTextChannel = MethodChannel('saathi/shared_text');
+  late final bool _receivesSharedText;
+  String? _sharedText;
+  bool _checkingSharedText = false;
+  bool _shareCheckRequested = false;
+
   late ActivityOwner activity;
   bool drawerOpen = false, drawerDragging = false, archivedView = false;
   bool desktopSettings = false;
@@ -257,6 +269,14 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _receivesSharedText =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    if (_receivesSharedText) {
+      _sharedTextChannel.setMethodCallHandler((call) async {
+        if (call.method == 'sharedTextAvailable') await _checkSharedText();
+      });
+      unawaited(_checkSharedText());
+    }
     activity = ActivityOwner(c);
     WidgetsBinding.instance.addObserver(this);
     c.addListener(syncServers);
@@ -305,7 +325,255 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
   int? shownSelection;
   final Map<ConversationIdentity, String> _drafts = {};
   ConversationIdentity? _draftOwner;
+  final _photoDrafts = <ConversationIdentity, List<ChatPhoto>>{};
+  List<ChatPhoto> get _draftPhotos => _photoDrafts[_draftOwner] ?? const [];
+  bool _pickingPhoto = false;
+  int _photoPickRevision = 0;
+  final _photoActionAnchor = LayerLink();
+  Route<bool>? _photoActionRoute;
+
+  Future<void> _openPhotoActions() async {
+    if (_photoActionRoute != null || _pickingPhoto || !c.canPickPhotos) return;
+    final revision = _photoPickRevision;
+    final selection = c.selectionGeneration;
+    final route = photoActionGroupRoute(context, _photoActionAnchor);
+    _photoActionRoute = route;
+    final selected = await Navigator.of(context).push(route);
+    if (!identical(_photoActionRoute, route)) return;
+    _photoActionRoute = null;
+    if (mounted &&
+        selected == true &&
+        revision == _photoPickRevision &&
+        selection == c.selectionGeneration) {
+      await _addPhoto();
+    }
+  }
+
+  void _closePhotoActions() {
+    final route = _photoActionRoute;
+    _photoActionRoute = null;
+    if (route != null) {
+      scheduleMicrotask(() {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+  }
+
+  Future<void> _addPhoto() async {
+    final owner = _draftOwner;
+    final session = c.current;
+    if (owner == null ||
+        session == null ||
+        _pickingPhoto ||
+        !c.canPickPhotos ||
+        _draftPhotos.length >= ChatPhoto.maxCount) {
+      return;
+    }
+    final revision = _photoPickRevision;
+    final selection = c.selectionGeneration;
+    final route = ModalRoute.of(context);
+    bool ownsResult() =>
+        mounted &&
+        revision == _photoPickRevision &&
+        selection == c.selectionGeneration &&
+        identical(c.current, session) &&
+        _draftOwner == owner &&
+        c.canPickPhotos &&
+        (route?.isCurrent ?? true) &&
+        !desktopSettings;
+
+    setState(() => _pickingPhoto = true);
+    try {
+      final verified = await c.verifyPhotoInput();
+      if (!ownsResult()) return;
+      if (!verified) {
+        _photoError('Could not verify photo support on this Hermes API.');
+        return;
+      }
+      final photo = await widget.pickPhoto();
+      if (photo == null || !ownsResult()) return;
+      final next = [..._draftPhotos, photo];
+      if (!ChatPhoto.fitsDraft(next)) {
+        throw const FormatException('Photos must total 1 MB or less.');
+      }
+      _photoDrafts[owner] = next;
+    } on FormatException catch (error) {
+      if (ownsResult()) _photoError(error.message);
+    } catch (_) {
+      if (ownsResult()) _photoError('Could not open that photo.');
+    } finally {
+      if (mounted) setState(() => _pickingPhoto = false);
+    }
+  }
+
+  void _photoError(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _removePhoto(int index) {
+    final next = [..._draftPhotos]..removeAt(index);
+    setState(() {
+      if (next.isEmpty) {
+        _photoDrafts.remove(_draftOwner);
+      } else {
+        _photoDrafts[_draftOwner!] = next;
+      }
+    });
+  }
+
+  Widget _composerFrame({
+    required Widget child,
+    required bool showAttachments,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    return TextFieldTapRegion(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (showAttachments)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: _attachmentMenu(),
+            ),
+          Expanded(
+            child: Container(
+              key: const Key('composer-outline'),
+              padding: const EdgeInsets.fromLTRB(15, 4, 5, 4),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(color: colors.outline),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  child,
+                  if (_draftPhotos.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(
+                        top: 4,
+                        bottom: 4,
+                        end: 8,
+                      ),
+                      child: ChatPhotoStrip(
+                        key: const Key('draft-photos'),
+                        photos: _draftPhotos,
+                        onRemove: _removePhoto,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _attachmentMenu() {
+    final full = _draftPhotos.length >= ChatPhoto.maxCount;
+    return CompositedTransformTarget(
+      link: _photoActionAnchor,
+      child: IconButton(
+        tooltip: full ? 'Up to ${ChatPhoto.maxCount} photos' : 'Add attachment',
+        onPressed: full || _pickingPhoto ? null : _openPhotoActions,
+        icon: const Icon(Icons.add),
+      ),
+    );
+  }
+
   final GlobalKey<TooltipState> _sendTooltipKey = GlobalKey<TooltipState>();
+
+  Future<void> _checkSharedText() async {
+    if (_sharedText != null) return;
+    _shareCheckRequested = true;
+    if (_checkingSharedText) return;
+    _checkingSharedText = true;
+    try {
+      // A warm intent can arrive while the initial platform reply is in flight.
+      while (mounted && _shareCheckRequested && _sharedText == null) {
+        _shareCheckRequested = false;
+        final text = await _sharedTextChannel.invokeMethod<String>(
+          'takePendingText',
+        );
+        if (mounted && text != null) setState(() => _sharedText = text);
+      }
+    } on MissingPluginException {
+      // The Android host can be absent in Flutter-only environments.
+    } on PlatformException {
+      // A subsequent native notification can request another read.
+    } finally {
+      _checkingSharedText = false;
+    }
+  }
+
+  bool _canEditDraft(ChatSession? session) =>
+      session != null &&
+      !c.unsavedChanges &&
+      !c.organizationBlocked &&
+      !c.readOnly &&
+      !c.changingConnection;
+
+  void _dismissSharedText(String text) {
+    if (_sharedText != text) return;
+    setState(() => _sharedText = null);
+    unawaited(_checkSharedText());
+  }
+
+  bool _sharedTextFitsDraft(String text) {
+    final existing = composer.text;
+    return text.length + (existing.isEmpty ? 0 : existing.length + 2) <=
+        ChatController.maxInputLength;
+  }
+
+  void _addSharedText(ChatSession session, String text) {
+    if (_sharedText != text ||
+        !identical(session, c.current) ||
+        _draftOwner != c.identityOf(session) ||
+        !_canEditDraft(session) ||
+        !_sharedTextFitsDraft(text)) {
+      return;
+    }
+    final existing = composer.text;
+    final draft = existing.isEmpty ? text : '$existing\n\n$text';
+    composer.value = TextEditingValue(
+      text: draft,
+      selection: TextSelection.collapsed(offset: draft.length),
+    );
+    _saveCurrentDraft();
+    _dismissSharedText(text);
+  }
+
+  Widget _sharedTextBar(ChatSession? session, String text) {
+    final fits = _sharedTextFitsDraft(text);
+    return Material(
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            Expanded(
+              child: session == null
+                  ? const Text('Open a chat for shared text')
+                  : TextButton(
+                      onPressed: _canEditDraft(session) && fits
+                          ? () => _addSharedText(session, text)
+                          : null,
+                      child: Text(fits ? 'Add shared text' : 'Draft too long'),
+                    ),
+            ),
+            IconButton(
+              tooltip: 'Discard shared text',
+              onPressed: () => _dismissSharedText(text),
+              icon: const Icon(Icons.close),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   void _saveCurrentDraft() {
     final owner = _draftOwner;
@@ -454,12 +722,16 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
     if (c.changingConnection) {
       scrollRevision++;
       _revokeRemoteOpen();
+      _photoPickRevision++;
+      _closePhotoActions();
     }
     final selectionChanged =
         !identical(shownOwner, c) || shownSelection != c.selectionGeneration;
     preserveTranscriptAnchor(selectionChanged);
     if (selectionChanged) {
       _revokeRemoteOpen();
+      _photoPickRevision++;
+      _closePhotoActions();
       desktopSettings = false;
       settingsSession = null;
       final nextSession = c.current;
@@ -470,6 +742,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
           _saveCurrentDraft();
         } else {
           _drafts.clear();
+          _photoDrafts.clear();
           _draftOwner = null;
         }
         final restored =
@@ -478,6 +751,10 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
           text: restored,
           selection: TextSelection.collapsed(offset: restored.length),
         );
+      }
+      if (_photoDrafts.isNotEmpty) {
+        final existing = c.sessions.map(c.identityOf).toSet();
+        _photoDrafts.removeWhere((owner, _) => !existing.contains(owner));
       }
       _draftOwner = nextIdentity;
       shownOwner = c;
@@ -595,16 +872,16 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Acknowledge unknown outcome?'),
+        title: const Text('Mark status as stopped?'),
         content: const Text(
-          'Prior work may already have had side effects. This marks the lost execution interrupted; it does not undo or repeat its work.',
+          'Prior work may already have had side effects. This marks the lost run as stopped; it does not undo or repeat that work.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Keep checking'),
           ),
-          TextButton(
+          FilledButton(
             onPressed: () => Navigator.pop(context, true),
             child: const Text('Acknowledge'),
           ),
@@ -684,6 +961,8 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     _revokeRemoteOpen(clearUi: false);
+    _closePhotoActions();
+    if (_receivesSharedText) _sharedTextChannel.setMethodCallHandler(null);
     activity.dispose();
     controlsUpdates?.cancel();
     revokeControls();
@@ -728,9 +1007,10 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
 
   Future<void> send() async {
     final text = composer.text.trim();
-    if (c.submit(text)) {
+    if (!_pickingPhoto && c.submit(text, photos: _draftPhotos)) {
       followStream = true;
-      if (_draftOwner != null) _drafts.remove(_draftOwner);
+      _drafts.remove(_draftOwner);
+      _photoDrafts.remove(_draftOwner);
       composer.clear();
       followOutput(newInput: true);
     }
@@ -790,6 +1070,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
         listenable: c,
         builder: (context, _) {
           final session = c.current;
+          final sharedText = _sharedText;
           final wide = AdaptiveChatShell.fits(context, constraints.maxWidth);
           if (wideNavigation != wide) {
             wideNavigation = wide;
@@ -798,6 +1079,29 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
             });
           }
           final thinking = c.showPendingThinking;
+          final transcriptShowsPendingStatus = thinking &&
+              (c.streamingText?.isEmpty ?? true) &&
+              (defaultTargetPlatform != TargetPlatform.android ||
+                  c.runObservationProblem != null);
+          final showObservationBanner = c.runObservationProblem != null &&
+              !(transcriptShowsPendingStatus &&
+                  c.runObservationProblem == c.pendingStatus);
+          final hasFeedbackBanners = c.queueStatus != null ||
+              c.uncertainInput != null ||
+              c.readOnly ||
+              c.error != null ||
+              showObservationBanner ||
+              c.unsavedChanges ||
+              c.organizationProblem != null ||
+              c.canonical != null;
+          final hideRunBarStatus = transcriptShowsPendingStatus ||
+              c.runObservationProblem == c.pendingStatus ||
+              (defaultTargetPlatform == TargetPlatform.android &&
+                  const {
+                    'Sending your message',
+                    'Waiting for its turn',
+                    'Working on your reply',
+                  }.contains(c.pendingStatus));
           final localMatches = searchLocalHistory(
             c.orderedSessions().where(
                   (s) =>
@@ -823,6 +1127,11 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
           final subtitle = session == null
               ? 'Your models. Your space.'
               : '${names.isEmpty ? 'Unavailable connection' : names.first['name']} · ${c.replyModel(session)}';
+          final inputEnabled = _canEditDraft(session);
+          final canSubmit = inputEnabled &&
+              !_pickingPhoto &&
+              c.queueStatus == null &&
+              (_draftPhotos.isEmpty || c.canAttachPhotos);
           return Listener(
             onPointerDown: (event) {
               if (!wide && event.position.dx <= 48) startDrawerGesture();
@@ -848,9 +1157,13 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                           key: chatSettingsKey,
                           controller: c,
                           session: session!,
+                          isModal: !wide,
                           onClose: () => setChatSettings(null),
                         )
                       : null,
+              onChatSettingsDismiss: () {
+                if (!c.organization.saving) setChatSettings(null);
+              },
               onDrawerChanged: (open) {
                 setState(() {
                   drawerOpen = open;
@@ -900,16 +1213,12 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                   ],
                 ),
                 actions: [
-                  if (wide &&
-                      session != null &&
-                      {
-                        TargetPlatform.linux,
-                        TargetPlatform.macOS,
-                        TargetPlatform.windows
-                      }.contains(Theme.of(context).platform))
+                  if (session != null)
                     TextFieldTapRegion(
                       child: IconButton(
                         tooltip: 'Chat settings',
+                        constraints:
+                            const BoxConstraints(minWidth: 48, minHeight: 48),
                         onPressed: () => setChatSettings(session),
                         icon: const Icon(Icons.tune_rounded),
                       ),
@@ -917,7 +1226,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                   if (!wide)
                     IconButton(
                       tooltip: 'New conversation',
-                      onPressed: c.busy ? null : newChat,
+                      onPressed: c.canStartNewSession ? newChat : null,
                       icon: const Icon(Icons.add_rounded),
                     ),
                   if (!wide)
@@ -931,7 +1240,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                           builder: (_) => ConnectionsPage(controller: c),
                         ),
                       ),
-                      icon: const Icon(Icons.tune_rounded),
+                      icon: const Icon(Icons.settings_outlined),
                     ),
                   if (session != null)
                     IconButton(
@@ -970,7 +1279,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: FilledButton.icon(
-                            onPressed: c.busy
+                            onPressed: !c.canStartNewSession
                                 ? null
                                 : () {
                                     if (!wide) Navigator.pop(context);
@@ -1167,6 +1476,8 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                               ],
                             ),
                           ),
+                        if (sharedText != null)
+                          _sharedTextBar(session, sharedText),
                         Expanded(
                           child: LayoutBuilder(
                             // Use the space left after the composer and run controls,
@@ -1177,8 +1488,9 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                   child: session == null ||
                                           session.messages.isEmpty &&
                                               c.pendingText == null &&
+                                              c.outbox.isEmpty &&
                                               !thinking &&
-                                              !c.busy
+                                              (c.streamingText?.isEmpty ?? true)
                                       ? Center(
                                           child: SingleChildScrollView(
                                             padding: const EdgeInsets.all(32),
@@ -1271,10 +1583,19 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                                           '${session.id}-$i'),
                                                       activityText:
                                                           precedingHistoryActivity(
-                                                              session.messages,
-                                                              i),
+                                                                session
+                                                                    .messages,
+                                                                i,
+                                                              ) ??
+                                                              (session.messages[i]
+                                                                          .metadata['stoppedByUser'] ==
+                                                                      true
+                                                                  ? 'Activity · Stopped before completion\nPartial reply kept. Nothing was resent.'
+                                                                  : null),
                                                       text: session
                                                           .messages[i].content,
+                                                      photos: session
+                                                          .messages[i].photos,
                                                       user: session.messages[i]
                                                               .role ==
                                                           'user',
@@ -1345,6 +1666,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                               if (c.pendingText != null)
                                                 MessageView(
                                                   text: c.pendingText!,
+                                                  photos: c.pendingPhotos,
                                                   user: true,
                                                   pending: true,
                                                 ),
@@ -1355,6 +1677,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                                 MessageView(
                                                   key: ValueKey(item.replyId),
                                                   text: item.text,
+                                                  photos: item.photos,
                                                   user: true,
                                                   pending: true,
                                                   onCancelPending: () =>
@@ -1403,14 +1726,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                           ),
                                         ),
                                 ),
-                                if (c.queueStatus != null ||
-                                    c.uncertainInput != null ||
-                                    c.readOnly ||
-                                    c.error != null ||
-                                    c.runObservationProblem != null ||
-                                    c.unsavedChanges ||
-                                    c.organizationProblem != null ||
-                                    c.canonical != null)
+                                if (hasFeedbackBanners)
                                   ConstrainedBox(
                                     // Feedback scrolls within a bounded share of the body;
                                     // short feedback gives its unused space to the transcript.
@@ -1425,172 +1741,268 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                       ),
                                       children: [
                                         if (c.canonical != null)
-                                          Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 16),
-                                            child: Row(
+                                          _FeedbackBanner(
+                                            tone: c.canonical!.problem !=
+                                                        null &&
+                                                    !c.canonical!.reconciling
+                                                ? _FeedbackTone.notice
+                                                : _FeedbackTone.neutral,
+                                            icon: c.canonical!.problem !=
+                                                        null &&
+                                                    !c.canonical!.reconciling
+                                                ? Icons.warning_amber_rounded
+                                                : Icons.link,
+                                            body: Text(
+                                              (c.canonical!.reconciling
+                                                      ? c.canonical!
+                                                          .pendingStatus
+                                                      : c.canonical!.problem) ??
+                                                  (c.runPending &&
+                                                          !(transcriptShowsPendingStatus &&
+                                                              c.canonical!
+                                                                      .pendingStatus ==
+                                                                  c.pendingStatus)
+                                                      ? c.canonical!.pendingStatus
+                                                      : 'Attached to Hermes'),
+                                            ),
+                                            trailing: IconButton(
+                                              tooltip: 'Resync Hermes session',
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              icon: const Icon(Icons.sync),
+                                              onPressed: c.refreshCanonical,
+                                            ),
+                                          ),
+                                        if (c.queueStatus != null ||
+                                            c.uncertainInput != null)
+                                          _FeedbackBanner(
+                                            tone: _FeedbackTone.notice,
+                                            icon: c.uncertainInput != null
+                                                ? Icons.warning_amber_rounded
+                                                : Icons.pause_circle_outline,
+                                            body: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
                                               children: [
-                                                Expanded(
-                                                  child: Text(
-                                                    (c.canonical!.reconciling
-                                                            ? c.canonical!
-                                                                .pendingStatus
-                                                            : c.canonical!
-                                                                .problem) ??
-                                                        (c.runPending
-                                                            ? c.canonical!
-                                                                .pendingStatus
-                                                            : 'Attached to Hermes'),
+                                                if (c.queueStatus != null)
+                                                  Text(c.queueStatus!),
+                                                if (c.uncertainInput != null)
+                                                  Padding(
+                                                    padding: EdgeInsets.only(
+                                                      top: c.queueStatus != null
+                                                          ? 4
+                                                          : 0,
+                                                    ),
+                                                    child: SelectableText(
+                                                      'Not sent again: ${c.uncertainInput!.text}',
+                                                    ),
                                                   ),
-                                                ),
-                                                IconButton(
-                                                  tooltip:
-                                                      'Resync Hermes session',
-                                                  icon: const Icon(Icons.sync),
-                                                  onPressed: c.refreshCanonical,
-                                                ),
                                               ],
                                             ),
-                                          ),
-                                        if (c.queueStatus != null)
-                                          Text(c.queueStatus!),
-                                        if (c.canResumeQueue &&
-                                            c.queueStatus != null)
-                                          TextButton(
-                                            onPressed: c.resumeQueue,
-                                            child: const Text('Resume queue'),
-                                          ),
-                                        if (c.uncertainInput != null)
-                                          SelectableText(
-                                            'Not sent again: ${c.uncertainInput!.text}',
-                                          ),
-                                        if (c.uncertainInput != null)
-                                          TextButton(
-                                            child: const Text(
-                                              'Abandon held outbox',
-                                            ),
-                                            onPressed: () async {
-                                              final source =
-                                                  c.uncertainInput!.session;
-                                              final confirmed =
-                                                  await showDialog<bool>(
-                                                context: context,
-                                                builder: (context) =>
-                                                    AlertDialog(
-                                                  scrollable: true,
-                                                  title: const Text(
-                                                    'Discard held recovery input?',
-                                                  ),
-                                                  content: const Text(
-                                                    'This removes the retained input and ALL queued followers for this conversation only. Nothing will be resent. If a request was dispatched, it may have executed: discarding does not stop the server or establish its outcome. You can instead keep this blocked and start a new conversation.',
-                                                  ),
-                                                  actions: [
-                                                    TextButton(
-                                                      onPressed: () =>
-                                                          Navigator.pop(
-                                                        context,
-                                                        false,
-                                                      ),
-                                                      child: const Text(
-                                                        'Keep blocked',
-                                                      ),
+                                            actions: [
+                                              if (c.canResumeQueue &&
+                                                  c.queueStatus != null)
+                                                FilledButton.tonal(
+                                                  style: FilledButton.styleFrom(
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    tapTargetSize:
+                                                        MaterialTapTargetSize
+                                                            .shrinkWrap,
+                                                    minimumSize:
+                                                        const Size(0, 32),
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 4,
                                                     ),
-                                                    TextButton(
-                                                      onPressed: () =>
-                                                          Navigator.pop(
-                                                        context,
-                                                        true,
-                                                      ),
-                                                      child: const Text(
-                                                        'Abandon all',
-                                                      ),
-                                                    ),
-                                                  ],
+                                                  ),
+                                                  onPressed: c.resumeQueue,
+                                                  child: const Text(
+                                                    'Resume queue',
+                                                  ),
                                                 ),
-                                              );
-                                              if (confirmed == true) {
-                                                await c
-                                                    .abandonHeldOutbox(source);
-                                              }
-                                            },
+                                              if (c.uncertainInput != null)
+                                                OutlinedButton(
+                                                  style:
+                                                      OutlinedButton.styleFrom(
+                                                    foregroundColor:
+                                                        Theme.of(context)
+                                                            .colorScheme
+                                                            .error,
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    tapTargetSize:
+                                                        MaterialTapTargetSize
+                                                            .shrinkWrap,
+                                                    minimumSize:
+                                                        const Size(0, 32),
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 4,
+                                                    ),
+                                                  ),
+                                                  child: const Text(
+                                                    'Abandon held outbox',
+                                                  ),
+                                                  onPressed: () async {
+                                                    final source = c
+                                                        .uncertainInput!
+                                                        .session;
+                                                    final confirmed =
+                                                        await showDialog<bool>(
+                                                      context: context,
+                                                      builder: (context) =>
+                                                          AlertDialog(
+                                                        scrollable: true,
+                                                        title: const Text(
+                                                          'Discard held messages?',
+                                                        ),
+                                                        content: const Text(
+                                                          'This clears the held message and all queued follow-ups in this conversation only. Nothing will be sent again. If a request already reached the server, discarding does not stop the server or confirm its result. You can keep this paused and start a new conversation instead.',
+                                                        ),
+                                                        actions: [
+                                                          TextButton(
+                                                            onPressed: () =>
+                                                                Navigator.pop(
+                                                              context,
+                                                              false,
+                                                            ),
+                                                            child: const Text(
+                                                              'Keep blocked',
+                                                            ),
+                                                          ),
+                                                          FilledButton(
+                                                            onPressed: () =>
+                                                                Navigator.pop(
+                                                              context,
+                                                              true,
+                                                            ),
+                                                            child: const Text(
+                                                              'Abandon all',
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    );
+                                                    if (confirmed == true) {
+                                                      await c.abandonHeldOutbox(
+                                                        source,
+                                                      );
+                                                    }
+                                                  },
+                                                ),
+                                            ],
                                           ),
                                         if (c.readOnly &&
                                             names.firstOrNull?['type'] ==
-                                                'hermesGateway') ...[
-                                          Padding(
-                                            padding: const EdgeInsets.all(16),
-                                            child: Text(session
-                                                        ?.canonicalProfileId ==
-                                                    null
-                                                ? 'This saved conversation has no verified host profile. Connect through Hermes Desktop / CLI and select the authorized session. Its old history will not be reassigned.'
-                                                : 'Reconnect to this conversation’s original Hermes host with a fresh invite. Nothing will be resent.'),
-                                          ),
-                                          if (session?.canonicalProfileId !=
-                                              null)
-                                            TextButton(
-                                              onPressed: !c.canChangeConnections
-                                                  ? null
-                                                  : () => Navigator.push(
-                                                        context,
-                                                        CanonicalConnectionRoute<
-                                                                void>(
-                                                            builder: (_) =>
-                                                                CanonicalConnectionPage(
-                                                                  controller: c,
-                                                                  connection:
-                                                                      names
-                                                                          .first,
-                                                                  targetSession:
-                                                                      session,
-                                                                )),
-                                                      ),
-                                              child: const Text(
-                                                  'Reconnect to original host'),
+                                                'hermesGateway')
+                                          _FeedbackBanner(
+                                            tone: _FeedbackTone.neutral,
+                                            icon: Icons.lock_outline,
+                                            body: Text(
+                                              session?.canonicalProfileId ==
+                                                      null
+                                                  ? 'This saved chat has no verified host profile. Connect through Hermes Desktop / CLI and choose the authorized session. Old history will not be moved.'
+                                                  : 'Reconnect to this chat’s original Hermes host with a fresh invite. Nothing will be sent again.',
                                             ),
-                                        ] else if (c.readOnly)
-                                          const Padding(
-                                            padding: EdgeInsets.all(16),
-                                            child: Text(
+                                            actions: [
+                                              if (session?.canonicalProfileId !=
+                                                  null)
+                                                TextButton(
+                                                  onPressed: !c
+                                                          .canChangeConnections
+                                                      ? null
+                                                      : () => Navigator.push(
+                                                            context,
+                                                            CanonicalConnectionRoute<
+                                                                void>(
+                                                              builder: (_) =>
+                                                                  CanonicalConnectionPage(
+                                                                controller: c,
+                                                                connection:
+                                                                    names.first,
+                                                                targetSession:
+                                                                    session,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                  child: const Text(
+                                                    'Reconnect to original host',
+                                                  ),
+                                                ),
+                                            ],
+                                          )
+                                        else if (c.readOnly)
+                                          const _FeedbackBanner(
+                                            tone: _FeedbackTone.neutral,
+                                            icon: Icons.lock_outline,
+                                            body: Text(
                                               'Read-only · This connection was removed or changed. Start a new conversation to send messages.',
                                             ),
                                           ),
-                                        if (c.runObservationProblem != null)
-                                          Text(c.runObservationProblem!),
-                                        if (c.organizationProblem != null) ...[
-                                          Text(c.organizationProblem!),
-                                          TextButton(
-                                            onPressed: c.organization.saving
-                                                ? null
-                                                : c.retryOrganizationSave,
-                                            child: const Text(
-                                              'Try saving details again',
+                                        if (showObservationBanner)
+                                          _FeedbackBanner(
+                                            tone: _FeedbackTone.notice,
+                                            icon: Icons.sync_problem_outlined,
+                                            body: Text(
+                                              c.runObservationProblem!,
                                             ),
                                           ),
-                                        ],
-                                        if (c.error != null)
-                                          Container(
-                                            width: double.infinity,
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .errorContainer,
-                                            padding: const EdgeInsets.all(16),
-                                            child: Text(
-                                              c.error!,
-                                              key: const Key('chat-error'),
-                                              style: TextStyle(
-                                                color: Theme.of(context)
-                                                    .colorScheme
-                                                    .onErrorContainer,
+                                        if (c.organizationProblem != null)
+                                          _FeedbackBanner(
+                                            tone: _FeedbackTone.notice,
+                                            icon: Icons.info_outline,
+                                            body: Text(c.organizationProblem!),
+                                            actions: [
+                                              OutlinedButton(
+                                                style: OutlinedButton.styleFrom(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                ),
+                                                onPressed: c.organization.saving
+                                                    ? null
+                                                    : c.retryOrganizationSave,
+                                                child: const Text(
+                                                  'Try saving details again',
+                                                ),
                                               ),
-                                            ),
+                                            ],
                                           ),
-                                        if (c.unsavedChanges)
-                                          TextButton.icon(
-                                            onPressed: c.retrySave,
-                                            icon:
-                                                const Icon(Icons.save_outlined),
-                                            label:
-                                                const Text('Try saving again'),
+                                        if (c.error != null || c.unsavedChanges)
+                                          _FeedbackBanner(
+                                            tone: _FeedbackTone.error,
+                                            icon: Icons.error_outline,
+                                            body: c.error != null
+                                                ? Text(
+                                                    c.error!,
+                                                    key: const Key(
+                                                      'chat-error',
+                                                    ),
+                                                  )
+                                                : const Text(
+                                                    'Changes on this device have not been saved yet.',
+                                                  ),
+                                            actions: [
+                                              if (c.unsavedChanges)
+                                                OutlinedButton.icon(
+                                                  style:
+                                                      OutlinedButton.styleFrom(
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                  ),
+                                                  onPressed: c.retrySave,
+                                                  icon: const Icon(
+                                                    Icons.save_outlined,
+                                                    size: 18,
+                                                  ),
+                                                  label: const Text(
+                                                    'Try saving again',
+                                                  ),
+                                                ),
+                                            ],
                                           ),
                                       ],
                                     ),
@@ -1601,72 +2013,154 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                         ),
                         if (c.currentRun != null && c.runPending)
                           Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                             child: !c.currentRun!.snapshot.terminal &&
                                     c.currentRun!.snapshot.pendingControls
                                         .isNotEmpty
-                                ? Row(
-                                    children: [
-                                      Expanded(
-                                        child: TextButton.icon(
-                                          onPressed: reviewControls,
-                                          icon:
-                                              const Icon(Icons.pending_actions),
-                                          label: Text(
-                                            c.currentRun!.snapshot
-                                                    .pendingControls
-                                                    .any(
-                                              (p) => p['kind'] == 'approval',
-                                            )
-                                                ? 'Review action'
-                                                : 'Answer needed',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                                ? _RunStatusChrome(
+                                    tone: _FeedbackTone.notice,
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: FilledButton.tonalIcon(
+                                            style: FilledButton.styleFrom(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                            ),
+                                            onPressed: reviewControls,
+                                            icon: const Icon(
+                                              Icons.pending_actions,
+                                              size: 18,
+                                            ),
+                                            label: Text(
+                                              c.currentRun!.snapshot
+                                                      .pendingControls
+                                                      .any(
+                                                (p) => p['kind'] == 'approval',
+                                              )
+                                                  ? 'Review action'
+                                                  : 'Answer needed',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      IconButton(
-                                        tooltip: 'Check status',
-                                        onPressed: c.busy
-                                            ? null
-                                            : () => c.checkRunStatus(),
-                                        icon: const Icon(Icons.refresh),
-                                      ),
-                                    ],
+                                        const SizedBox(width: 4),
+                                        IconButton(
+                                          tooltip: 'Check status',
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: c.busy
+                                              ? null
+                                              : () => c.checkRunStatus(),
+                                          icon: const Icon(Icons.refresh),
+                                        ),
+                                      ],
+                                    ),
                                   )
-                                : Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: defaultTargetPlatform ==
-                                                        TargetPlatform
-                                                            .android &&
-                                                    const {
-                                                      'Sending your message',
-                                                      'Waiting for its turn',
-                                                      'Working on your reply',
-                                                    }.contains(c.pendingStatus)
-                                                ? const SizedBox.shrink()
-                                                : Text(
-                                                    c.pendingStatus,
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
+                                : !hideRunBarStatus ||
+                                        (c.currentRun!.snapshot.status ==
+                                                'unknown' &&
+                                            c.currentRun!.runId != null)
+                                    ? _RunStatusChrome(
+                                        tone: _FeedbackTone.neutral,
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: hideRunBarStatus
+                                                      ? const SizedBox.shrink()
+                                                      : Text(
+                                                          c.pendingStatus,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                ),
+                                                if (c.currentRun!.runId == null)
+                                                  TextButton(
+                                                    style: TextButton.styleFrom(
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                    ),
+                                                    onPressed: c.busy
+                                                        ? null
+                                                        : () =>
+                                                            c.checkRunStatus(),
+                                                    child: Text(
+                                                      c.currentRun!.data[
+                                                                  'attempted'] ==
+                                                              true
+                                                          ? 'Refresh'
+                                                          : 'Reconnect',
+                                                    ),
+                                                  )
+                                                else
+                                                  IconButton(
+                                                    tooltip: 'Check status',
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    onPressed: c.busy
+                                                        ? null
+                                                        : () =>
+                                                            c.checkRunStatus(),
+                                                    icon: const Icon(
+                                                      Icons.refresh,
+                                                    ),
                                                   ),
-                                          ),
+                                              ],
+                                            ),
+                                            if (c.currentRun!.snapshot.status ==
+                                                    'unknown' &&
+                                                c.currentRun!.runId != null)
+                                              Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: OutlinedButton(
+                                                  style:
+                                                      OutlinedButton.styleFrom(
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                  ),
+                                                  onPressed: c.busy
+                                                      ? null
+                                                      : acknowledgeUnknown,
+                                                  child: const Text(
+                                                    'Acknowledge unknown outcome',
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      )
+                                    : Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.end,
+                                        children: [
                                           if (c.currentRun!.runId == null)
                                             TextButton(
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                              ),
                                               onPressed: c.busy
                                                   ? null
                                                   : () => c.checkRunStatus(),
-                                              child: const Text('Reconnect'),
+                                              child: Text(
+                                                c.currentRun!.data[
+                                                            'attempted'] ==
+                                                        true
+                                                    ? 'Refresh'
+                                                    : 'Reconnect',
+                                              ),
                                             )
                                           else
                                             IconButton(
                                               tooltip: 'Check status',
+                                              visualDensity:
+                                                  VisualDensity.compact,
                                               onPressed: c.busy
                                                   ? null
                                                   : () => c.checkRunStatus(),
@@ -1674,19 +2168,6 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                             ),
                                         ],
                                       ),
-                                      if (c.currentRun!.snapshot.status ==
-                                              'unknown' &&
-                                          c.currentRun!.runId != null)
-                                        TextButton(
-                                          onPressed: c.busy
-                                              ? null
-                                              : acknowledgeUnknown,
-                                          child: const Text(
-                                            'Acknowledge unknown outcome',
-                                          ),
-                                        ),
-                                    ],
-                                  ),
                           ),
                         SafeArea(
                           top: false,
@@ -1715,83 +2196,117 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                     ),
                                   ),
                                 if (c.canGuideRun || c.canStopRun)
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.end,
-                                    children: [
-                                      if (c.canGuideRun)
-                                        IconButton(
-                                          tooltip: 'Guide current work',
-                                          onPressed: composer.text
-                                                  .trim()
-                                                  .isEmpty
-                                              ? null
-                                              : () async {
-                                                  final text = composer.text;
-                                                  if (await c.controlRun(
-                                                        guidance: text,
-                                                      ) &&
-                                                      mounted &&
-                                                      composer.text == text) {
-                                                    if (_draftOwner != null) {
-                                                      _drafts
-                                                          .remove(_draftOwner);
-                                                    }
-                                                    composer.clear();
-                                                    setState(() {});
-                                                  }
-                                                },
-                                          icon: const Icon(
-                                            Icons.assistant_direction_outlined,
-                                          ),
-                                        ),
-                                      if (c.canStopRun)
-                                        IconButton(
-                                          tooltip: 'Stop current work',
-                                          onPressed: () => c.controlRun(),
-                                          icon: const Icon(
-                                            Icons.stop_circle_outlined,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                Container(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(15, 4, 5, 4),
-                                  decoration: BoxDecoration(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .surfaceContainerLow,
-                                    borderRadius: BorderRadius.circular(26),
-                                    border: Border.all(
-                                      color:
-                                          Theme.of(context).colorScheme.outline,
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 6),
+                                    child: Align(
+                                      alignment: Alignment.centerRight,
+                                      child: Wrap(
+                                        alignment: WrapAlignment.end,
+                                        spacing: 8,
+                                        runSpacing: 4,
+                                        children: [
+                                          if (c.canGuideRun)
+                                            Tooltip(
+                                              message: 'Guide current work',
+                                              child: OutlinedButton.icon(
+                                                style: OutlinedButton.styleFrom(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 10,
+                                                  ),
+                                                ),
+                                                onPressed: _draftPhotos
+                                                            .isNotEmpty ||
+                                                        composer.text
+                                                            .trim()
+                                                            .isEmpty
+                                                    ? null
+                                                    : () async {
+                                                        final text =
+                                                            composer.text;
+                                                        if (await c.controlRun(
+                                                              guidance: text,
+                                                            ) &&
+                                                            mounted &&
+                                                            composer.text ==
+                                                                text) {
+                                                          if (_draftOwner !=
+                                                              null) {
+                                                            _drafts.remove(
+                                                              _draftOwner,
+                                                            );
+                                                          }
+                                                          composer.clear();
+                                                          setState(() {});
+                                                        }
+                                                      },
+                                                icon: const Icon(
+                                                  Icons
+                                                      .assistant_direction_outlined,
+                                                  size: 18,
+                                                ),
+                                                label: const Text('Guide'),
+                                              ),
+                                            ),
+                                          if (c.canStopRun)
+                                            Tooltip(
+                                              message: 'Stop current work',
+                                              child: OutlinedButton.icon(
+                                                style: OutlinedButton.styleFrom(
+                                                  foregroundColor:
+                                                      Theme.of(context)
+                                                          .colorScheme
+                                                          .error,
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 10,
+                                                  ),
+                                                ),
+                                                onPressed: () => c.controlRun(),
+                                                icon: const Icon(
+                                                  Icons.stop_circle_outlined,
+                                                  size: 18,
+                                                ),
+                                                label: const Text('Stop'),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
                                     ),
                                   ),
+                                _composerFrame(
+                                  showAttachments: c.canPickPhotos,
                                   child: Row(
                                     crossAxisAlignment: CrossAxisAlignment.end,
                                     children: [
                                       Expanded(
                                         child: GrowingMessageInput(
                                           controller: composer,
-                                          enabled: session != null &&
-                                              !c.unsavedChanges &&
-                                              !c.organizationBlocked &&
-                                              !c.readOnly &&
-                                              !c.changingConnection,
+                                          enabled: inputEnabled,
+                                          hasPhotos: _draftPhotos.isNotEmpty,
                                           onChanged: (_) {
                                             _saveCurrentDraft();
                                             setState(() {});
                                           },
-                                          onSubmit: c.readOnly ||
-                                                  c.changingConnection ||
-                                                  session == null ||
-                                                  c.unsavedChanges ||
-                                                  c.organizationBlocked ||
-                                                  c.queueStatus != null
-                                              ? null
-                                              : send,
+                                          onSubmit: canSubmit ? send : null,
                                         ),
                                       ),
+                                      if (c.canStopDirectReply)
+                                        IconButton(
+                                          tooltip: 'Stop reply',
+                                          constraints: const BoxConstraints(
+                                            minWidth: 48,
+                                            minHeight: 48,
+                                          ),
+                                          onPressed: c.stopDirectReply,
+                                          icon: const Icon(
+                                            Icons.stop_circle_outlined,
+                                          ),
+                                        ),
                                       PromptOptimizer(
                                         key: ValueKey(session?.id),
                                         controller: c,
@@ -1809,17 +2324,14 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                             triggerMode:
                                                 TooltipTriggerMode.manual,
                                             child: IconButton.filled(
-                                              onPressed: c.readOnly ||
-                                                      c.changingConnection ||
-                                                      session == null ||
-                                                      c.unsavedChanges ||
-                                                      c.organizationBlocked ||
-                                                      c.queueStatus != null ||
-                                                      composer.text
-                                                          .trim()
-                                                          .isEmpty
-                                                  ? null
-                                                  : send,
+                                              onPressed: canSubmit &&
+                                                      (composer.text
+                                                              .trim()
+                                                              .isNotEmpty ||
+                                                          _draftPhotos
+                                                              .isNotEmpty)
+                                                  ? send
+                                                  : null,
                                               icon: const Icon(
                                                 Icons.arrow_upward_rounded,
                                               ),
@@ -1905,6 +2417,130 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
       );
 }
 
+enum _FeedbackTone { neutral, notice, error }
+
+class _FeedbackBanner extends StatelessWidget {
+  const _FeedbackBanner({
+    required this.tone,
+    required this.icon,
+    required this.body,
+    this.actions = const [],
+    this.trailing,
+  });
+
+  final _FeedbackTone tone;
+  final IconData icon;
+  final Widget body;
+  final List<Widget> actions;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final (background, foreground) = switch (tone) {
+      _FeedbackTone.neutral => (
+          colors.surfaceContainerHigh,
+          colors.onSurface,
+        ),
+      _FeedbackTone.notice => (
+          colors.secondaryContainer,
+          colors.onSecondaryContainer,
+        ),
+      _FeedbackTone.error => (
+          colors.errorContainer,
+          colors.onErrorContainer,
+        ),
+    };
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 18, color: foreground),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: DefaultTextStyle.merge(
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.35,
+                color: foreground,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  body,
+                  if (actions.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: actions,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (trailing != null) trailing!,
+        ],
+      ),
+    );
+  }
+}
+
+class _RunStatusChrome extends StatelessWidget {
+  const _RunStatusChrome({
+    required this.tone,
+    required this.child,
+  });
+
+  final _FeedbackTone tone;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final (background, foreground) = switch (tone) {
+      _FeedbackTone.neutral => (
+          colors.surfaceContainerHigh,
+          colors.onSurface,
+        ),
+      _FeedbackTone.notice => (
+          colors.secondaryContainer,
+          colors.onSecondaryContainer,
+        ),
+      _FeedbackTone.error => (
+          colors.errorContainer,
+          colors.onErrorContainer,
+        ),
+    };
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: DefaultTextStyle.merge(
+        style: TextStyle(color: foreground),
+        child: child,
+      ),
+    );
+  }
+}
+
 class MessageView extends StatefulWidget {
   const MessageView({
     super.key,
@@ -1914,6 +2550,7 @@ class MessageView extends StatefulWidget {
     this.answerBuilder,
     this.usage,
     this.contextMetadata,
+    this.photos = const [],
     this.pending = false,
     this.onCancelPending,
     this.onOpenLink,
@@ -1921,6 +2558,7 @@ class MessageView extends StatefulWidget {
   final String text;
   final bool user;
   final bool pending;
+  final List<ChatPhoto> photos;
   final VoidCallback? onCancelPending;
 
   /// Optional test/host hook for opening validated external Markdown links.
@@ -2001,6 +2639,17 @@ class _MessageViewState extends State<MessageView> {
       _pulse = null;
       _glow = false;
     }
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          _buildMessage(context, constraints, animate: animate),
+    );
+  }
+
+  Widget _buildMessage(
+    BuildContext context,
+    BoxConstraints constraints, {
+    required bool animate,
+  }) {
     final desktop = const {
       TargetPlatform.linux,
       TargetPlatform.macOS,
@@ -2061,7 +2710,11 @@ class _MessageViewState extends State<MessageView> {
                         ? const Duration(milliseconds: 1400)
                         : Duration.zero,
                     curve: Curves.easeInOut,
-                    constraints: const BoxConstraints(maxWidth: 720),
+                    constraints: BoxConstraints(
+                      maxWidth: widget.user
+                          ? (constraints.maxWidth * .85).clamp(0, 720)
+                          : 720,
+                    ),
                     padding: const EdgeInsets.symmetric(
                         horizontal: 18, vertical: 14),
                     decoration: BoxDecoration(
@@ -2089,19 +2742,27 @@ class _MessageViewState extends State<MessageView> {
                           : CrossAxisAlignment.end,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (widget.user)
-                          Text(
-                            widget.text,
-                            style: TextStyle(
-                                fontSize: 17,
-                                height: 1.45,
-                                fontStyle:
-                                    widget.pending ? FontStyle.italic : null,
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSecondaryContainer),
-                          )
-                        else ...[
+                        if (widget.user) ...[
+                          if (widget.photos.isNotEmpty)
+                            Padding(
+                              padding: EdgeInsets.only(
+                                bottom: widget.text.isEmpty ? 0 : 8,
+                              ),
+                              child: ChatPhotoStrip(photos: widget.photos),
+                            ),
+                          if (widget.text.isNotEmpty)
+                            Text(
+                              widget.text,
+                              style: TextStyle(
+                                  fontSize: 17,
+                                  height: 1.45,
+                                  fontStyle:
+                                      widget.pending ? FontStyle.italic : null,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSecondaryContainer),
+                            )
+                        ] else ...[
                           if (widget.answerBuilder case final wrap?)
                             wrap(markdown!)
                           else

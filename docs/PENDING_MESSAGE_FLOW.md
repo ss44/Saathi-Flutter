@@ -84,11 +84,18 @@ FIFO remains honestly local.
   A disconnected one-use-grant connection needs a fresh host invitation; the app
   does not invent credentials or silently redial consumed authority.
 - The installed official HTTP Runs routes expose status by `run_id`, not a
-  read-only idempotency-key lookup. If its entire admission reply is lost before
-  the run ID is known, this refinement retains uncertainty and explains the
-  limitation. Check status must not POST an uncertain prompt again, even with
-  the original idempotency key. A proven never-dispatched prepared operation
-  remains explicitly dispatchable. Canonical exact-input receipts are separate.
+  read-only idempotency-key lookup. When an admission reply is lost before the
+  `run_id` is known (`attempted == true`, `runId == null`), Saathi performs a
+  bounded automatic and manual read-only chat refresh (`GET /api/sessions/{session_id}/messages`)
+  bound to the original connection authority rather than stranding the user on
+  an unactionable dead-end notice. After verifying prefix alignment against
+  local history, it string-matches the submitted input after existing messages
+  to recover a missing `run_id` (transitioning to live `GET /v1/runs/{run_id}`
+  status checks) or settle a completed assistant reply. Diverged or foreign
+  session history fails closed. Refresh never POSTs an uncertain prompt again,
+  even with the original idempotency key; a proven never-dispatched prepared
+  operation remains explicitly dispatchable via Reconnect. Canonical exact-input
+  receipts remain separate.
 - On desktop, public Runs `tool.started`/`tool.completed`/`tool.failed` labels appear
   below thinking. Only bounded tool identifiers are rendered, not arguments,
   result previews, raw errors, reasoning or arbitrary model claims. The current
@@ -98,28 +105,27 @@ FIFO remains honestly local.
   source ownership remain authoritative. Receipt recovery alone does not release
   followers before the recovered snapshot has been saved.
 
-## Android HTTP Hermes: pending bubble and foreground status sync
+## Android HTTP Hermes: thinking indicator and foreground status sync
 
 For HTTP Hermes connections on Android, a message uses the durable Runs admission
 and original run ID rather than a generation-long completion request or activity
 SSE. Servers without that verified capability get an actionable limitation before
 inference; they are not silently downgraded to a fragile compatibility request.
 
-- The assistant waiting bubble follows the pinned `ss44/sathi.ai` plugin's visual
-  pattern: immediate playful text, italic
-  half-opacity primary text, a primary spinner and local elapsed seconds. It has
-  no extra heading or label. Saathi shuffles plugin jokes and 200 new lines,
-  leaving out originals that read like actual status or errors. The copy rotates
-  every ten seconds while actively waiting in the foreground on all platforms.
-  Reduced-motion and accessible navigation keep the phrase static. The elapsed
-  clock measures this mounted waiting view, not server execution time.
+- The thinking indicator shows an italic phrase with a shimmer directly on the
+  chat canvas. Saathi shuffles jokes from the pinned `ss44/sathi.ai` plugin and
+  200 new lines, leaving out originals that read like actual status or errors.
+  The copy rotates every ten seconds while actively waiting in the foreground
+  on all platforms. Reduced-motion and accessible navigation keep the phrase
+  static and hide the elapsed clock. The clock measures local time since the
+  waiting view started.
 - Ordinary sending/queued/running labels do not add another block beneath the
-  Android bubble. Real recovery, decisions, failures and controls remain visible.
+  Android indicator. Real recovery, decisions, failures and controls remain visible.
   The Android status-only path does not show the Agent activity button; it has
   no activity stream to fill the panel. Streamed desktop activity, canonical
   Gateway reply streaming, and the separate Stop and decision controls are
   unchanged.
-  The final authoritative answer removes the waiting bubble; HTTP event-fed
+  The final authoritative answer removes the thinking indicator; HTTP event-fed
   partial answers are ignored. Desktop streaming behavior is unchanged.
 - Backgrounding suspends observation. Foreground return or controller recreation
   restores the original durable operation and uses bounded status GETs to sync
