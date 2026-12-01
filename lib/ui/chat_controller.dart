@@ -1810,6 +1810,7 @@ class ChatController extends ChangeNotifier {
       if (retry != null) {
         await retry();
         _canonicalSaveRetry = null;
+        unsavedChanges = _canonicalQueueSaveRetry != null;
         _scheduleSelectedQueue();
         return;
       }

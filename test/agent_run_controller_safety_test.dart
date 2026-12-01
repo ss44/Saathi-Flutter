@@ -148,7 +148,8 @@ void main() {
     expect(restored.runPending, isTrue);
     expect(restored.currentRun!.key, keys.single);
     expect(restored.currentRun!.payload, bodies.single);
-    expect(restored.runObservationProblem, contains('cannot look it up'));
+    expect(
+        restored.runObservationProblem, 'Refreshing chat to sync your reply');
     await restored.checkRunStatus();
     expect(keys.length, 1);
     expect(restored.current!.messages, isEmpty);
