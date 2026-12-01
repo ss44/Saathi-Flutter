@@ -19,7 +19,7 @@ class FlowFixture {
   Completer<void>? discovery;
   bool lostAck = false, unavailable = false;
   String status = 'queued';
-  int posts = 0, reads = 0;
+  int posts = 0, reads = 0, historyReads = 0;
   double width = 390, scale = 1;
   bool reduced = false;
   Future<void> mount(WidgetTester t) async {
@@ -47,6 +47,10 @@ class FlowFixture {
                   if (lostAck) throw const SocketException('lost response');
                   return http.Response(
                       '{"run_id":"original","status":"queued"}', 202);
+                }
+                if (r.method == 'GET' && r.url.path.endsWith('/messages')) {
+                  historyReads++;
+                  return http.Response('{}', 503);
                 }
                 reads++;
                 if (unavailable) return http.Response('{}', 503);
@@ -202,8 +206,11 @@ void main() {
     await t.runAsync(() => sending);
     await t.pump();
     expect(find.byKey(const Key('chat-error')), findsNothing);
-    expect(find.byType(BusyThinking), findsNothing);
+    expect(find.byType(BusyThinking), findsOneWidget);
+    expect(f.c.runObservationProblem, 'Refreshing chat to sync your reply');
+    final priorReads = f.historyReads;
     await t.runAsync(() => f.c.checkRunStatus());
+    expect(f.historyReads, greaterThan(priorReads));
     await t.pump(const Duration(seconds: 30));
     expect(f.posts, 1);
     expect(f.reads, 0);
