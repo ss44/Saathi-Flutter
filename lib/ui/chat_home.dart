@@ -12,7 +12,8 @@ import '../chat_organization/reported_usage.dart';
 import '../agent_activity/activity_owner.dart';
 import '../agent_activity/activity_strip.dart';
 import '../agent_activity/activity_model.dart';
-import '../core/saathi_core.dart' show ChatPhoto, ProviderException, RemoteSession;
+import '../core/saathi_core.dart'
+    show ChatPhoto, ProviderException, RemoteSession;
 import 'remote_sessions.dart';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
