@@ -1200,6 +1200,7 @@ class ChatController extends ChangeNotifier {
   bool get usesRunStatusSync =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   final Map<String, RunOperation> runs = {};
+  final _previewAtLimit = Expando<bool>();
   final _streamText = <String, String>{};
   final _streamCursors = <String, BigInt>{};
   final _observationProblems = <String, String>{};
@@ -1466,10 +1467,18 @@ class ChatController extends ChangeNotifier {
       };
       notifyListeners();
     }
-    if (event['event'] == 'message.delta' && event['delta'] is String) {
-      final text = '${_streamText[op.key] ?? ''}${event['delta']}';
-      if (text.length <= 256 * 1024) _streamText[op.key] = text;
-      notifyListeners();
+    final delta = event['delta'];
+    if (kind == 'message.delta' &&
+        delta is String &&
+        _previewAtLimit[op] != true) {
+      final previous = _streamText[op.key] ?? '';
+      if (delta.length > maxStreamPreviewLength - previous.length) {
+        // Once a fragment is omitted, later fragments cannot extend this prefix.
+        _previewAtLimit[op] = true;
+      } else {
+        _streamText[op.key] = previous + delta;
+        notifyListeners();
+      }
     }
     if ([
       'run.completed',
@@ -2316,8 +2325,9 @@ class ChatController extends ChangeNotifier {
         generation == _runsGeneration && _active(session, connection, op);
     if (!isCurrent()) return;
     final snapshot = op.snapshot;
+    final preview = snapshot.terminal ? _streamText.remove(op.key) : null;
     if (snapshot.terminal) {
-      _streamText.remove(op.key);
+      _reportedActivity.remove(op.key);
       _streamCursors.remove(op.key);
       _observationProblems.remove(op.key);
       _statusFailures.remove(op.key);
@@ -2421,7 +2431,32 @@ class ChatController extends ChangeNotifier {
           : 'This reply was stopped';
       _paused[session] =
           '$result. Prior work may have had side effects. Review before choosing Resume.';
+      final partialId = 'partial-${op.key}';
+      if (preview != null &&
+          preview.trim().isNotEmpty &&
+          !session.messages.any((m) => m.id == partialId)) {
+        final now = DateTime.now().toUtc().toIso8601String();
+        session.messages.addAll([
+          ChatMessage(
+            role: 'user',
+            content: op.input,
+            photos: op.photos,
+            id: 'input-${op.key}',
+            metadata: {'timestamp': now},
+          ),
+          ChatMessage(
+            role: 'model',
+            content: preview,
+            id: partialId,
+            metadata: {'timestamp': now, 'incomplete': true},
+          ),
+        ]);
+      }
       try {
+        if (!op.committed && session.messages.any((m) => m.id == partialId)) {
+          await store.saveChats(sessions.map((s) => s.toJson()).toList());
+          if (!isCurrent()) return;
+        }
         await _commitRun(session, connection, op);
         if (!isCurrent()) return;
         error = '$result. Prior work may have had side effects.';
