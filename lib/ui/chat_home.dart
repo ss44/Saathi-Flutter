@@ -22,6 +22,7 @@ import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/semantics.dart';
 
 import 'transcript_latest.dart';
+import 'transcript_refresh.dart';
 import 'local_history_search.dart';
 import 'transcript_presentation.dart';
 import '../update_host.dart';
@@ -1156,6 +1157,14 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
           final subtitle = session == null
               ? 'Your models. Your space.'
               : '${names.isEmpty ? 'Unavailable connection' : names.first['name']} · ${c.replyModel(session)}';
+          final refreshOwner = c.transcriptRefreshOwner;
+          final refresh = c.canRefreshTranscript
+              ? () => c.refreshTranscript(refreshOwner)
+              : null;
+          Widget transcriptPane({required Widget child}) => Expanded(
+                child: TranscriptRefresh(
+                    owner: refreshOwner, onRefresh: refresh, child: child),
+              );
           final inputEnabled = _canEditDraft(session);
           final canSubmit = inputEnabled &&
               !_pickingPhoto &&
@@ -1242,6 +1251,13 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                   ],
                 ),
                 actions: [
+                  if (refresh != null)
+                    TextFieldTapRegion(
+                        child: IconButton(
+                      tooltip: 'Refresh conversation',
+                      onPressed: refresh,
+                      icon: const Icon(Icons.refresh),
+                    )),
                   if (session != null)
                     TextFieldTapRegion(
                       child: IconButton(
@@ -1523,7 +1539,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                             // so feedback cannot push them beyond the usable screen.
                             builder: (_, constraints) => Column(
                               children: [
-                                Expanded(
+                                transcriptPane(
                                   child: session == null ||
                                           session.messages.isEmpty &&
                                               c.pendingText == null &&
@@ -1532,6 +1548,8 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                               (c.streamingText?.isEmpty ?? true)
                                       ? Center(
                                           child: SingleChildScrollView(
+                                            physics:
+                                                const AlwaysScrollableScrollPhysics(),
                                             padding: const EdgeInsets.all(32),
                                             child: Column(
                                               mainAxisSize: MainAxisSize.min,
@@ -1605,6 +1623,8 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                           },
                                           child: ListView(
                                             controller: scroll,
+                                            physics:
+                                                const AlwaysScrollableScrollPhysics(),
                                             padding: const EdgeInsets.symmetric(
                                               horizontal: 22,
                                               vertical: 24,

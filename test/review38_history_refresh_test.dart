@@ -261,6 +261,130 @@ void main() {
     expect(f.replies, isEmpty);
   });
 
+  test('local Hermes transcript refresh uses the committed run session only',
+      () async {
+    final f = RefreshFixture();
+    await f.start();
+    addTearDown(f.close);
+    final c = f.c;
+    final session =
+        ChatSession(id: 'local', connectionId: 'original', model: 'model');
+    c.sessions.add(session);
+    c.select(session);
+    final client = RunClient('https://original.example', 'fixture');
+    addTearDown(client.close);
+    final op = await client.prepare(RunLedger(f.store.secrets),
+        local: session.id,
+        existingSessionId: 'external',
+        input: 'Original input',
+        model: 'model',
+        instructions: '',
+        history: [],
+        authorityEpoch: c.connections.single['authorityEpoch']);
+    c.runs[session.id] = op;
+    expect(c.canRefreshTranscript, isFalse);
+    await c.refreshTranscript(c.transcriptRefreshOwner);
+    expect(f.requests, isEmpty);
+    op.data['committed'] = true;
+    expect(c.canRefreshTranscript, isTrue);
+    final originalScope = op.data['scope'];
+    op.data['scope'] = '0' * 64;
+    await c.refreshTranscript(c.transcriptRefreshOwner);
+    expect(f.requests, isEmpty);
+    expect(session.messages, isEmpty);
+    op.data['scope'] = originalScope;
+    await c.refreshTranscript(c.transcriptRefreshOwner);
+    expect(f.reads, 1);
+    expect(c.sessions, [session]);
+    expect(session.messages.last.content, 'Original answer');
+  });
+
+  testWidgets('iOS pull hold cancels on a one-pixel reversal before deadline',
+      (t) async {
+    final f = RefreshFixture();
+    await t.runAsync(() async {
+      await f.start();
+      await f.open();
+    });
+    addTearDown(f.close);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpWidget(MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.iOS),
+      home: ChatHome(controller: f.c),
+    ));
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('composer')), 'Private draft');
+    final list = find.byType(TranscriptLatest);
+    Future<TestGesture> pull() async {
+      final finger = await t.startGesture(t.getCenter(list));
+      await finger.moveBy(const Offset(0, -30));
+      await finger.moveBy(const Offset(0, -40));
+      await t.pump();
+      expect(find.text('Hold to refresh'), findsOneWidget);
+      return finger;
+    }
+
+    final first = await pull();
+    await t.pump(const Duration(milliseconds: 1999));
+    await first.moveBy(const Offset(0, 1));
+    await t.pump(const Duration(seconds: 2));
+    expect(find.text('Hold to refresh'), findsNothing);
+    expect(f.reads, 1);
+    await first.up();
+    await t.pumpAndSettle();
+    final early = await pull();
+    await early.up();
+    await t.pump(const Duration(seconds: 2));
+    expect(f.reads, 1);
+    final background = await pull();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump(const Duration(seconds: 2));
+    expect(f.reads, 1);
+    await background.up();
+    await t.pumpAndSettle();
+    final switched = await pull();
+    final original = f.c.current!;
+    f.c.current = null;
+    f.c.select(original);
+    await t.pump(const Duration(seconds: 2));
+    expect(f.reads, 1);
+    await switched.up();
+    await t.pumpAndSettle();
+    final sourceChange = await pull();
+    await f.c.updateConnection(
+        'original', {...f.c.connections.single, 'name': 'Revised'});
+    await t.pump(const Duration(seconds: 2));
+    expect(f.reads, 1);
+    await sourceChange.up();
+    await t.pumpAndSettle();
+    f.extend();
+    final held = await pull();
+    await t.pump(const Duration(seconds: 2));
+    await network(t);
+    await held.moveBy(const Offset(0, -8));
+    await t.pump(const Duration(seconds: 3));
+    await held.up();
+    expect(f.reads, 2);
+    expect(f.c.current!.messages.last.content, 'External new third row');
+    expect(
+        t.widget<TextField>(find.byKey(const Key('composer'))).controller!.text,
+        'Private draft');
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(320, 700);
+    t.view.viewInsets = const FakeViewPadding(bottom: 250);
+    t.platformDispatcher.textScaleFactorTestValue = 1.8;
+    addTearDown(t.view.reset);
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    await t.pumpAndSettle();
+    final refresh = find.byTooltip('Refresh conversation').hitTestable();
+    expect(refresh, findsOneWidget);
+    await t.tap(refresh);
+    await network(t);
+    expect(f.reads, 3);
+    await t.pumpWidget(const SizedBox());
+  });
+
   for (final longHistory in [false, true]) {
     testWidgets(
         'actual drawer reopens same idle chat with fresh history and keeps draft and reader long=$longHistory',
