@@ -1934,6 +1934,14 @@ class ChatController extends ChangeNotifier {
     Map<String, dynamic> connection,
     RemoteSession remote, {
     bool Function()? isOwnerCurrent,
+  }) =>
+      _continueRemote(connection, remote, isOwnerCurrent: isOwnerCurrent);
+
+  Future<void> _continueRemote(
+    Map<String, dynamic> connection,
+    RemoteSession remote, {
+    bool Function()? isOwnerCurrent,
+    ChatSession? refreshTarget,
   }) async {
     if (busy ||
         unsavedChanges ||
@@ -1949,11 +1957,12 @@ class ChatController extends ChangeNotifier {
     final mutation = _canonicalMutationEpoch;
     final selected = current;
     final selection = selectionGeneration;
-    final existing = sessions
-        .where((s) =>
-            s.connectionId == connection['id'] &&
-            s.remoteSessionId == remote.id)
-        .firstOrNull;
+    final existing = refreshTarget ??
+        sessions
+            .where((s) =>
+                s.connectionId == connection['id'] &&
+                s.remoteSessionId == remote.id)
+            .firstOrNull;
     final before = existing == null ? null : [...existing.messages];
     final wasIdle = existing != null && _canRefreshRemoteHistory(existing);
     bool valid() =>
@@ -2080,6 +2089,74 @@ class ChatController extends ChangeNotifier {
       client?.close();
       attachingRemote = false;
       notifyListeners();
+    }
+  }
+
+  /// Revokes delayed refresh gestures even across a same-frame source change.
+  Object get transcriptRefreshOwner => (
+        this,
+        selectionGeneration,
+        _canonicalMutationEpoch,
+        canonical,
+        currentRun
+      );
+
+  /// Only expose observations of the selected conversation's own backend.
+  bool get canRefreshTranscript {
+    final session = current;
+    if (session == null ||
+        readOnly ||
+        _runsPaused ||
+        busy ||
+        changingConnection ||
+        attachingRemote ||
+        unsavedChanges) {
+      return false;
+    }
+    if (session.canonicalProfileId != null) {
+      return canonical?.observable == true;
+    }
+    final op = currentRun;
+    final connection =
+        connections.where((c) => c['id'] == session.connectionId).firstOrNull;
+    if (connection?['type'] != 'hermes' ||
+        op != null &&
+            op.data['authorityEpoch'] != connection?['authorityEpoch']) {
+      return false;
+    }
+    if (op != null && !op.committed) {
+      return op.runId != null || op.data['attempted'] == true;
+    }
+    return (session.remoteSessionId != null || op != null) &&
+        _canRefreshRemoteHistory(session);
+  }
+
+  /// Reuses canonical resync, status observation or conservative history import.
+  Future<void> refreshTranscript(Object owner) async {
+    if (owner != transcriptRefreshOwner || !canRefreshTranscript) return;
+    final session = current!;
+    if (canonical != null) return refreshCanonical();
+    if (currentRun != null && !currentRun!.committed) {
+      return checkRunStatus(sessionId: session.id, observeOnly: true);
+    }
+    final connection =
+        connections.singleWhere((c) => c['id'] == session.connectionId);
+    try {
+      await _continueRemote(
+          connection,
+          RemoteSession({
+            'id': session.remoteSessionId ?? currentRun!.sessionId,
+            'source': 'api_server'
+          }),
+          refreshTarget: session,
+          isOwnerCurrent: () => owner == transcriptRefreshOwner);
+    } catch (e) {
+      if (!_disposed && owner == transcriptRefreshOwner && !unsavedChanges) {
+        error = e is RemoteContinuationUnavailable
+            ? e.message.toString()
+            : 'Could not refresh this conversation. Try again.';
+        notifyListeners();
+      }
     }
   }
 
@@ -2574,6 +2651,7 @@ class ChatController extends ChangeNotifier {
   Future<void> checkRunStatus({
     String? sessionId,
     bool acknowledgeUnknown = false,
+    bool observeOnly = false,
     bool automatic = false,
   }) async {
     if (_disposed || _runsPaused || busy) return;
@@ -2627,6 +2705,7 @@ class ChatController extends ChangeNotifier {
         } else {
           // A prepared operation that provably never reached dispatch may still
           // be sent by an explicit user action. Uncertain sends never are.
+          if (observeOnly) return;
           await client.submit(op, _ledger, isCurrent: isCurrent);
         }
       }
