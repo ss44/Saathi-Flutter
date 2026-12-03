@@ -145,6 +145,10 @@ void main() {
     ));
     await tester.pumpAndSettle();
     final input = find.byKey(const Key('composer'));
+    final bubble = tester.getRect(find.byKey(const Key('composer-outline')));
+    final add = tester.getRect(find.byTooltip('Add attachment'));
+    expect(bubble.contains(add.topLeft), isTrue);
+    expect(bubble.contains(add.bottomRight), isTrue);
     await tester.enterText(
         input, 'A draft caption that is long enough to wrap.');
     await _openPhotos(tester);

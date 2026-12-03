@@ -431,45 +431,34 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
   }) {
     final colors = Theme.of(context).colorScheme;
     return TextFieldTapRegion(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          if (showAttachments)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: _attachmentMenu(),
-            ),
-          Expanded(
-            child: Container(
-              key: const Key('composer-outline'),
-              padding: const EdgeInsets.fromLTRB(15, 4, 5, 4),
-              decoration: BoxDecoration(
-                color: colors.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(26),
-                border: Border.all(color: colors.outline),
+      child: Container(
+        key: const Key('composer-outline'),
+        padding:
+            EdgeInsetsDirectional.fromSTEB(showAttachments ? 5 : 15, 4, 5, 4),
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(26),
+          border: Border.all(color: colors.outline),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            child,
+            if (_draftPhotos.isNotEmpty)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(
+                  top: 4,
+                  bottom: 4,
+                  end: 8,
+                ),
+                child: ChatPhotoStrip(
+                  key: const Key('draft-photos'),
+                  photos: _draftPhotos,
+                  onRemove: _removePhoto,
+                ),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  child,
-                  if (_draftPhotos.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsetsDirectional.only(
-                        top: 4,
-                        bottom: 4,
-                        end: 8,
-                      ),
-                      child: ChatPhotoStrip(
-                        key: const Key('draft-photos'),
-                        photos: _draftPhotos,
-                        onRemove: _removePhoto,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -2369,6 +2358,7 @@ class _ChatHomeState extends State<ChatHome> with WidgetsBindingObserver {
                                   child: Row(
                                     crossAxisAlignment: CrossAxisAlignment.end,
                                     children: [
+                                      if (c.canPickPhotos) _attachmentMenu(),
                                       Expanded(
                                         child: GrowingMessageInput(
                                           controller: composer,
